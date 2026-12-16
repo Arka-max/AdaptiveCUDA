@@ -1,0 +1,57 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# Compiled binaries
+*.exe
+*.obj
+*.o
+*.dll
+*.lib
+*.so
+*.a
+*.pdb
+*.exp
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# CUDA generated files
+*.ptx
+*.cubin
+*.fatbin
+
+# Downloaded model weights
+/models/*
+!/models/.gitkeep
+*.safetensors
+*.gguf
+*.bin
+*.pth
+*.pt
+
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
+
+# Profiling reports
+*.ncu-rep
+*.nsys-rep
+
+# Week 1 learning experiments
+experiments/
+
+# IDE configuration
+.vscode/
+.vs/
+
+# Logs
+*.log

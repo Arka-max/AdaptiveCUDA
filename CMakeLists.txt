@@ -17,12 +17,12 @@ add_executable(AdaptiveCUDA
     src/kernels/hello.cu
     src/memory/tensor.cpp
     src/kernels/tensor_ops.cu
+    src/models/weight_loader.cpp
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE
     ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/third_party
 )
 
-target_link_libraries(AdaptiveCUDA PRIVATE
-    CUDA::cudart
-)
+target_link_libraries(AdaptiveCUDA PRIVATE CUDA::cudart)

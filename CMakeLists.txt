@@ -18,6 +18,7 @@ add_executable(AdaptiveCUDA
     src/memory/tensor.cpp
     src/kernels/tensor_ops.cu
     src/models/weight_loader.cpp
+    src/models/model_weights.cpp
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <cstdint>
 #include <cstddef>
+#include<vector>
 
 #include "adaptivecuda/tensor_metadata.h"
 
@@ -16,6 +17,12 @@ private:
     uint64_t dataStartOffset = 0;
 
     std::unordered_map<std::string, TensorMetadata> tensors;
+    
+    void loadHeader();
+
+    void validateMetadata(const TensorMetadata& metadata) const;
+
+    static float bf16ToFloat(uint16_t value);
 
 public:
 
@@ -29,7 +36,8 @@ public:
 
     bool hasTensor(const std::string& name) const;
 
-    const TensorMetadata& getTensorMetadata(
-        const std::string& name
-    ) const;
+    const TensorMetadata& getTensorMetadata(const std::string& name) const;
+
+    std::vector<float> loadTensor(const std::string& name) const;
+
 };

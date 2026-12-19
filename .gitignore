@@ -55,3 +55,6 @@ experiments/
 
 # Logs
 *.log
+
+# Pretrained model files
+models/smollm2-135m/

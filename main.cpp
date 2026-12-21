@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <iomanip>
 #include <cmath>
+#include "adaptivecuda/token_loader.h"
 
 using namespace std;
 
@@ -852,6 +853,330 @@ bool testPretrainedGPUWeights()
     }
 }
 
+bool testTokenLoader()
+{
+    try
+    {
+        int vocabSize = 49152;
+
+        TokenLoader loader(
+            "data/input_tokens.json",
+            vocabSize
+        );
+
+        cout << "\nTokenLoader Test" << endl;
+        cout << "----------------------------" << endl;
+
+        cout << "Original prompt: "<< loader.getPrompt() << endl;
+
+        cout << "Token count: "<< loader.getTokenCount() << endl;
+
+        const vector<int>& tokenIds =loader.getTokenIds();
+
+        cout << "Token IDs: ";
+
+        for (int id : tokenIds)
+        {
+            cout << id << " ";
+        }
+
+        cout << endl;
+
+        cout << "Vocabulary size: " << vocabSize << endl;
+
+        cout << "Token storage: " << tokenIds.size() * sizeof(int)<< " bytes" << endl;
+
+        vector<int> expected = {57, 2606, 39971, 4895};
+
+        return
+            loader.getPrompt() == "I love CUDA" &&
+            loader.getTokenCount() == 4 &&
+            tokenIds == expected;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+bool testInvalidTokens(
+    const string& filePath,
+    const string& expectedError
+)
+{
+    try
+    {
+        TokenLoader loader(filePath, 49152);
+
+        return false;
+    }
+    catch (const runtime_error& e)
+    {
+        cout << "Detected error: "
+             << e.what() << endl;
+
+        return string(e.what()) == expectedError;
+    }
+    catch (const exception& e)
+    {
+        cout << "Unexpected error: "
+             << e.what() << endl;
+
+        return false;
+    }
+}
+
+bool testEmbeddingMatrix()
+{
+    try
+    {
+        WeightLoader loader("models/smollm2-135m/model.safetensors");
+
+        string name = "model.embed_tokens.weight";
+
+        cout << "\nEmbedding Matrix Test" << endl;
+        cout << "----------------------------" << endl;
+
+        if (!loader.hasTensor(name))
+        {
+            cout << "Embedding matrix not found" << endl;
+            return false;
+        }
+
+        const TensorMetadata& metadata = loader.getTensorMetadata(name);
+
+        cout << "Tensor name: " << metadata.name << endl;
+
+        cout << "Data type: "  << metadata.dtype << endl;
+
+        cout << "Shape: ";
+
+        for (int dim : metadata.shape)
+        {
+            cout << dim << " ";
+        }
+
+        cout << endl;
+
+        cout << "Total parameters: " << metadata.getNumElements() << endl;
+
+        cout << "Original storage: " << metadata.getNumBytes()  << " bytes" << endl;
+
+        cout << "Original storage: " << metadata.getNumBytes() / (1024.0 * 1024.0)
+             << " MiB" << endl;
+
+        if (metadata.shape != vector<int>{49152, 576} || metadata.dtype != "BF16")
+        {
+            return false;
+        }
+
+        vector<float> embeddings =  loader.loadTensor(name);
+
+        cout << "Converted elements: " << embeddings.size() << endl;
+
+        cout << "Converted storage: " << embeddings.size() * sizeof(float)
+             << " bytes" << endl;
+
+        cout << "Converted storage: " << embeddings.size() * sizeof(float) / (1024.0 * 1024.0)
+             << " MiB" << endl;
+
+        cout << "\nFirst 10 embedding values:" << endl;
+
+        for (int i = 0; i < 10; i++)
+        {
+            cout << embeddings.at(i) << " ";
+        }
+
+        cout << endl;
+
+        return
+            metadata.getNumElements() == 28311552 &&
+            metadata.getNumBytes() == 56623104 &&
+            embeddings.size() == 28311552;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+bool testGPUEmbeddingMatrix()
+{
+    try
+    {
+        WeightLoader loader("models/smollm2-135m/model.safetensors");
+
+        ModelWeights weights;
+
+        string name = "model.embed_tokens.weight";
+
+        cout << "\nGPU Embedding Matrix Test" << endl;
+        cout << "----------------------------" << endl;
+
+        weights.loadWeight(loader, name);
+
+        if (!weights.hasWeight(name))
+        {
+            return false;
+        }
+
+        Tensor& embeddingMatrix = weights.get(name);
+
+        cout << "Loaded tensor: " << name << endl;
+
+        cout << "Shape: ";
+
+        for (int dim : embeddingMatrix.getShape())
+        {
+            cout << dim << " ";
+        }
+
+        cout << endl;
+
+        cout << "Total parameters: "
+             << embeddingMatrix.getNumElements()
+             << endl;
+
+        cout << "GPU storage: "
+             << embeddingMatrix.getNumBytes()
+             << " bytes" << endl;
+
+        cout << "GPU storage: "
+             << embeddingMatrix.getNumBytes()
+                / (1024.0 * 1024.0)
+             << " MiB" << endl;
+
+        cout << "GPU address: "
+             << embeddingMatrix.getData()
+             << endl;
+
+        cout << "Total loaded weights: "
+             << weights.getWeightCount()
+             << endl;
+
+        return
+            embeddingMatrix.getShape()
+                == vector<int>{49152, 576} &&
+            embeddingMatrix.getNumElements()
+                == 28311552 &&
+            embeddingMatrix.getNumBytes()
+                == 113246208 &&
+            embeddingMatrix.getData() != nullptr &&
+            weights.getWeightCount() == 1;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+bool testEmbeddingVerification()
+{
+    try
+    {
+        WeightLoader loader(
+            "models/smollm2-135m/model.safetensors"
+        );
+
+        ModelWeights weights;
+
+        string name = "model.embed_tokens.weight";
+
+        cout << "\nEmbedding Verification Test" << endl;
+        cout << "----------------------------" << endl;
+
+        vector<float> cpuEmbeddings =
+            loader.loadTensor(name);
+
+        weights.loadWeight(loader, name);
+
+        Tensor& gpuTensor = weights.get(name);
+
+        vector<float> gpuEmbeddings =
+            gpuTensor.copyToHost();
+
+        cout << "CPU elements: "
+             << cpuEmbeddings.size() << endl;
+
+        cout << "GPU elements: "
+             << gpuEmbeddings.size() << endl;
+
+        if (cpuEmbeddings.size() != gpuEmbeddings.size() ||
+            cpuEmbeddings.size() != 28311552)
+        {
+            return false;
+        }
+
+        size_t mismatches = 0;
+
+        for (size_t i = 0; i < cpuEmbeddings.size(); i++)
+        {
+            if (cpuEmbeddings[i] != gpuEmbeddings[i])
+            {
+                mismatches++;
+            }
+        }
+
+        cout << "Total mismatches: "
+             << mismatches << endl;
+
+        int tokenId = 57;
+        int hiddenDim = 576;
+
+        int offset = tokenId * hiddenDim;
+
+        cout << "\nToken ID: " << tokenId << endl;
+        cout << "Starting offset: " << offset << endl;
+
+        cout << "\nFirst 10 CPU embedding values:" << endl;
+
+        for (int i = 0; i < 10; i++)
+        {
+            cout << cpuEmbeddings[offset + i] << " ";
+        }
+
+        cout << endl;
+
+        cout << "\nFirst 10 GPU embedding values:" << endl;
+
+        for (int i = 0; i < 10; i++)
+        {
+            cout << gpuEmbeddings[offset + i] << " ";
+        }
+
+        cout << endl;
+
+        size_t storage = weights.getTotalBytes();
+
+        cout << "\nGPU weight storage: "
+             << storage / (1024.0 * 1024.0)
+             << " MiB" << endl;
+
+        weights.clear();
+
+        cout << "After clearing weights: "
+             << weights.getTotalBytes()
+             << " bytes" << endl;
+
+        return
+            mismatches == 0 &&
+            storage == 113246208 &&
+            weights.getTotalBytes() == 0;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
 int main()
 {
     cout << "AdaptiveCUDA Component Tests" << endl;
@@ -886,6 +1211,39 @@ int main()
     bool test16 = testPretrainedWeights();
 
     bool test17 = testPretrainedGPUWeights();
+
+    bool test18 = testTokenLoader();
+
+    bool test19 = testInvalidTokens(
+    "data/negative_token.json",
+    "Token ID out of vocabulary range"
+);
+
+bool test20 = testInvalidTokens(
+    "data/out_of_range_token.json",
+    "Token ID out of vocabulary range"
+);
+
+bool test21 = testInvalidTokens(
+    "data/empty_tokens.json",
+    "Invalid or empty token array"
+);
+
+bool test22 = testInvalidTokens(
+    "data/invalid_count.json",
+    "Token count mismatch"
+);
+
+bool test23 = testInvalidTokens(
+    "data/invalid_token_type.json",
+    "Token ID must be an integer"
+);
+
+bool test24 = testEmbeddingMatrix();
+
+bool test25 = testGPUEmbeddingMatrix();
+
+bool test26 = testEmbeddingVerification();
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -941,10 +1299,39 @@ int main()
      << (test17 ? "PASSED" : "FAILED")
      << endl;
 
+    cout << "TokenLoader test: "
+     << (test18 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Negative token detection: "
+     << (test19 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Out of range token detection: "
+     << (test20 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Empty token detection: "
+     << (test21 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Token count mismatch detection: "
+     << (test22 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Invalid token type detection: "
+     << (test23 ? "PASSED" : "FAILED") << endl;
+    
+    cout << "Embedding matrix test: "
+     << (test24 ? "PASSED" : "FAILED") << endl;
+
+    cout << "GPU embedding matrix test: "
+     << (test25 ? "PASSED" : "FAILED") << endl;
+
+    cout << "Embedding verification test: "
+     << (test26 ? "PASSED" : "FAILED") << endl;
+
     if (test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
-    test9 && test10 && test11 && test12 && test13 && test14 && test15 && test16 &&
-    test17)
+    test9 && test10 && test11 && test12 &&
+    test13 && test14 && test15 && test16 &&
+    test17 && test18 && test19 && test20 &&
+    test21 && test22 && test23 && test24 && test25 && test26)
     {
         cout << "All component tests passed." << endl;
         return 0;

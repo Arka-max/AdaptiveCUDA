@@ -1,0 +1,10 @@
+{
+    "prompt": "I love CUDA",
+    "token_ids": [
+        57,
+        49152,
+        39971,
+        4895
+    ],
+    "num_tokens": 4
+}

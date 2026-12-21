@@ -58,3 +58,6 @@ experiments/
 
 # Pretrained model files
 models/smollm2-135m/
+
+#tokens
+/data/input_tokens.json

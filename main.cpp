@@ -10,6 +10,10 @@
 #include <iomanip>
 #include <cmath>
 #include "adaptivecuda/token_loader.h"
+#include "adaptivecuda/embedding.h"
+#include <memory>
+#include <limits>
+#include <algorithm>
 
 using namespace std;
 
@@ -1177,6 +1181,472 @@ bool testEmbeddingVerification()
     }
 }
 
+bool testGPUTokenTransfer()
+{
+    int* d_tokenIds = nullptr;
+
+    try
+    {
+        TokenLoader loader("data/input_tokens.json",49152);
+
+        const vector<int>& h_tokenIds =loader.getTokenIds();
+
+        size_t tokenCount = h_tokenIds.size();
+
+        size_t bytes = tokenCount * sizeof(int);
+
+        cout << "\nGPU Token Transfer Test" << endl;
+        cout << "----------------------------" << endl;
+
+        cout << "Token count: "<< tokenCount << endl;
+
+        cout << "Memory required: " << bytes << " bytes" << endl;
+
+        vector<int> readback(tokenCount);
+
+        if (cudaMalloc(&d_tokenIds, bytes)!= cudaSuccess)
+        {
+            throw runtime_error( "GPU token allocation failed");
+        }
+
+        if (cudaMemcpy(d_tokenIds,h_tokenIds.data(), bytes, cudaMemcpyHostToDevice
+            ) != cudaSuccess)
+        {
+            throw runtime_error("Token transfer to GPU failed");
+        }
+
+        cout << "GPU address: "<< d_tokenIds << endl;
+
+        if (cudaMemcpy(readback.data(),d_tokenIds,bytes,cudaMemcpyDeviceToHost
+            ) != cudaSuccess)
+        {
+            throw runtime_error("Token readback failed");
+        }
+
+        cout << "CPU token IDs: ";
+
+        for (int id : h_tokenIds)
+        {
+            cout << id << " ";
+        }
+
+        cout << endl;
+
+        cout << "GPU token IDs: ";
+
+        for (int id : readback)
+        {
+            cout << id << " ";
+        }
+
+        cout << endl;
+
+        cudaFree(d_tokenIds);
+
+        return h_tokenIds == readback;
+    }
+    catch (const exception& e)
+    {
+        if (d_tokenIds != nullptr)
+        {
+            cudaFree(d_tokenIds);
+        }
+
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+vector<float> cpuEmbeddingLookup(const vector<int>& tokenIds,const vector<float>& embeddingMatrix,
+    int hiddenDim)
+{
+    size_t numTokens = tokenIds.size();
+
+    vector<float> output(numTokens * hiddenDim);
+
+    for (size_t i = 0; i < numTokens; i++)
+    {
+        int tokenId = tokenIds[i];
+
+        for (int j = 0; j < hiddenDim; j++)
+        {
+            size_t inputIndex =static_cast<size_t>(tokenId)* hiddenDim + j;
+
+            size_t outputIndex =i * hiddenDim + j;
+
+            output[outputIndex] =embeddingMatrix.at(inputIndex);
+        }
+    }
+
+    return output;
+}
+
+double benchmarkEmbeddingKernel(const int* d_tokenIds,const float* d_embeddingMatrix,
+    float* d_output,int numTokens,int hiddenDim,int threadsPerBlock)
+{
+    const int warmupRuns = 20;
+    const int benchmarkRuns = 1000;
+
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+
+    auto check = [](cudaError_t error)
+    {
+        if (error != cudaSuccess)
+        {
+            throw runtime_error(cudaGetErrorString(error));
+        }
+    };
+
+    try
+    {
+        check(cudaEventCreate(&start));
+        check(cudaEventCreate(&stop));
+
+        // Warm-up runs
+
+        for (int i = 0; i < warmupRuns; i++)
+        {
+            launchEmbeddingKernel(d_tokenIds, d_embeddingMatrix, d_output,numTokens,
+                hiddenDim,threadsPerBlock);
+        }
+
+        check(cudaDeviceSynchronize());
+
+        // Start timing
+
+        check(cudaEventRecord(start));
+
+        for (int i = 0; i < benchmarkRuns; i++)
+        {
+            launchEmbeddingKernel(d_tokenIds, d_embeddingMatrix, d_output,numTokens,
+                hiddenDim,threadsPerBlock);
+        }
+
+        // Stop timing
+
+        check(cudaEventRecord(stop));
+
+        check(cudaEventSynchronize(stop));
+
+        float totalTimeMs = 0.0f;
+
+        check(cudaEventElapsedTime(&totalTimeMs, start,stop));
+
+        double averageTimeUs = (totalTimeMs * 1000.0) / benchmarkRuns;
+
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+
+        return averageTimeUs;
+    }
+    catch (...)
+    {
+        if (start != nullptr)
+        {
+            cudaEventDestroy(start);
+        }
+
+        if (stop != nullptr)
+        {
+            cudaEventDestroy(stop);
+        }
+
+        throw;
+    }
+}
+
+bool testEmbeddingLookup()
+{
+    try
+    {
+        cout << "\nCUDA Embedding Lookup Test" << endl;
+        cout << "----------------------------" << endl;
+
+        // Step 1: Load input tokens
+
+        TokenLoader tokenLoader("data/input_tokens.json",49152);
+
+        const vector<int>& tokenIds =  tokenLoader.getTokenIds();
+
+        if (tokenIds.size() > numeric_limits<int>::max())
+        {
+            throw runtime_error("Too many tokens");
+        }
+
+        int numTokens = static_cast<int>(tokenIds.size());
+
+        // Step 2: Load pretrained weights
+
+        WeightLoader weightLoader("models/smollm2-135m/model.safetensors");
+
+        ModelWeights weights;
+
+        string name = "model.embed_tokens.weight";
+
+        weights.loadWeight(weightLoader, name);
+
+        Tensor& embeddingMatrix = weights.get(name);
+
+        if (embeddingMatrix.getShape() != vector<int>{49152, 576})
+        {
+            throw runtime_error("Unexpected embedding matrix shape");
+        }
+
+        int hiddenDim = embeddingMatrix.getShape()[1];
+
+        // Step 3: Create output tensor
+
+        Tensor output({numTokens, hiddenDim});
+
+        // Step 4: Allocate GPU memory for token IDs
+
+        int* rawTokenIds = nullptr;
+
+        size_t bytes =tokenIds.size() * sizeof(int);
+
+        if (cudaMalloc(&rawTokenIds, bytes)
+            != cudaSuccess)
+        {
+            throw runtime_error("Token allocation failed");
+        }
+
+        unique_ptr<int, decltype(&cudaFree)> d_tokenIds(rawTokenIds, cudaFree);
+
+        // Step 5: Transfer token IDs to GPU
+
+        if (cudaMemcpy(d_tokenIds.get(),tokenIds.data(), bytes,cudaMemcpyHostToDevice
+            ) != cudaSuccess)
+        {
+            throw runtime_error("Token transfer failed");
+        }
+
+        // Step 6: Launch our custom CUDA kernel
+
+        launchEmbeddingKernel(d_tokenIds.get(),embeddingMatrix.getData(),output.getData(),
+            numTokens,hiddenDim );
+
+        cudaError_t error = cudaDeviceSynchronize();
+
+        if (error != cudaSuccess)
+        {
+            throw runtime_error(cudaGetErrorString(error));
+        }
+
+        // Step 7: Retrieve output for inspection
+
+        vector<float> result = output.copyToHost();
+
+        
+
+        vector<float> cpuWeights =  weightLoader.loadTensor(name);
+
+        vector<float> cpuResult =
+            cpuEmbeddingLookup(
+                tokenIds,
+                cpuWeights,
+                hiddenDim
+            );
+
+        vector<int> configurations = {64, 128, 256, 512, 576};
+
+        double bestTime = numeric_limits<double>::max();
+
+        int bestThreads = 0;
+
+        bool allConfigurationsPassed = true;
+
+        int trials = 5;
+
+        cout << "\nEmbedding Kernel Configuration Benchmark"
+            << endl;
+
+        cout << "------------------------------------------"
+            << endl;
+
+        for (int threads : configurations)
+        {
+            vector<double> timings;
+
+            // Clear previous output to detect missing writes
+
+            cudaError_t resetError = cudaMemset(
+                output.getData(),
+                0xFF,
+                output.getNumBytes()
+            );
+
+            if (resetError != cudaSuccess)
+            {
+                throw runtime_error(
+                    cudaGetErrorString(resetError)
+                );
+            }
+
+            for (int trial = 0; trial < trials; trial++)
+            {
+                double time = benchmarkEmbeddingKernel(
+                    d_tokenIds.get(),
+                    embeddingMatrix.getData(),
+                    output.getData(),
+                    numTokens,
+                    hiddenDim,
+                    threads
+                );
+
+                timings.push_back(time);
+            }
+
+            vector<float> gpuResult =
+                output.copyToHost();
+
+            bool correct = (gpuResult == cpuResult);
+
+            if (!correct)
+            {
+                allConfigurationsPassed = false;
+            }
+
+            sort(timings.begin(), timings.end());
+
+            double medianTime =
+                timings[timings.size() / 2];
+
+            double minTime = timings.front();
+
+            double maxTime = timings.back();
+
+            cout << fixed << setprecision(4);
+
+            cout << "Threads: " << threads
+                << " | Median: " << medianTime << " us"
+                << " | Min: " << minTime << " us"
+                << " | Max: " << maxTime << " us"
+                << " | " << (correct ? "PASS" : "FAIL")
+                << endl;
+
+            if (correct && medianTime < bestTime)
+            {
+                bestTime = medianTime;
+
+                bestThreads = threads;
+            }
+        }
+
+        if (bestThreads == 0)
+        {
+            throw runtime_error(
+                "No valid embedding configuration"
+            );
+        }
+
+        cout << "\nBest configuration: "
+            << bestThreads
+            << " threads per block" << endl;
+
+        cout << "Best median execution time: "
+            << bestTime
+            << " us" << endl;
+
+        if (cpuResult.size() != result.size())
+        {
+            cout << "Output size mismatch!" << endl;
+
+            return false;
+        }
+
+        size_t mismatches = 0;
+
+        for (size_t i = 0; i < cpuResult.size(); i++)
+        {
+            if (cpuResult[i] != result[i])
+            {
+                if (mismatches < 5)
+                {
+                    cout << "Mismatch at index: "
+                        << i << endl;
+
+                    cout << "CPU value: "
+                        << cpuResult[i] << endl;
+
+                    cout << "GPU value: "
+                        << result[i] << endl;
+                }
+
+                mismatches++;
+            }
+        }
+
+        cout << "\nEmbedding Correctness Verification"
+            << endl;
+
+        cout << "----------------------------" << endl;
+
+        cout << "CPU elements: "
+            << cpuResult.size() << endl;
+
+        cout << "GPU elements: "
+            << result.size() << endl;
+
+        cout << "Total comparisons: "
+            << cpuResult.size() << endl;
+
+        cout << "Total mismatches: "
+            << mismatches << endl;
+
+        cout << "Prompt: "
+             << tokenLoader.getPrompt() << endl;
+
+        cout << "Number of tokens: "
+             << numTokens << endl;
+
+        cout << "Hidden dimension: "
+             << hiddenDim << endl;
+
+        cout << "Output shape: "
+             << numTokens << " x "
+             << hiddenDim << endl;
+
+        cout << "Output elements: "
+             << output.getNumElements() << endl;
+
+        cout << "Output memory: "
+             << output.getNumBytes()
+             << " bytes" << endl;
+
+        cout << fixed << setprecision(8);
+
+        for (int i = 0; i < numTokens; i++)
+        {
+            cout << "\nToken position: "<< i << endl;
+
+            cout << "Token ID: " << tokenIds[i] << endl;
+
+            cout << "First 10 embedding values:" << endl;
+
+            for (int j = 0; j < 10; j++)
+            {
+                size_t index =static_cast<size_t>(i)* hiddenDim + j;
+
+                cout << result.at(index) << " ";
+            }
+
+            cout << endl;
+        }
+
+            return  output.getShape() == vector<int>{numTokens, hiddenDim} &&
+                    result.size() == static_cast<size_t>(numTokens) * hiddenDim &&
+                    mismatches == 0 && allConfigurationsPassed;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
 int main()
 {
     cout << "AdaptiveCUDA Component Tests" << endl;
@@ -1244,6 +1714,10 @@ bool test24 = testEmbeddingMatrix();
 bool test25 = testGPUEmbeddingMatrix();
 
 bool test26 = testEmbeddingVerification();
+
+bool test27 = testGPUTokenTransfer();
+
+bool test28 = testEmbeddingLookup();
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -1326,12 +1800,18 @@ bool test26 = testEmbeddingVerification();
     cout << "Embedding verification test: "
      << (test26 ? "PASSED" : "FAILED") << endl;
 
+    cout << "GPU token transfer: "
+     << (test27 ? "PASSED" : "FAILED") << endl;
+
+    cout << "CUDA embedding lookup: "
+     << (test28 ? "PASSED" : "FAILED") << endl;
+
     if (test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
     test9 && test10 && test11 && test12 &&
     test13 && test14 && test15 && test16 &&
     test17 && test18 && test19 && test20 &&
-    test21 && test22 && test23 && test24 && test25 && test26)
+    test21 && test22 && test23 && test24 && test25 && test26 &&test27 && test28) 
     {
         cout << "All component tests passed." << endl;
         return 0;

@@ -20,6 +20,7 @@ add_executable(AdaptiveCUDA
     src/models/weight_loader.cpp
     src/models/model_weights.cpp
     src/models/token_loader.cpp
+    src/kernels/embedding.cu
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

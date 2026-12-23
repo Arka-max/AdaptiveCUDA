@@ -14,8 +14,13 @@
 #include <memory>
 #include <limits>
 #include <algorithm>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include "adaptivecuda/rmsnorm.h"
 
 using namespace std;
+
+using json = nlohmann::json;
 
 bool testBasicAddition()
 {
@@ -1647,6 +1652,925 @@ bool testEmbeddingLookup()
     }
 }
 
+vector<float> cpuRMSNorm(const vector<float>& input,const vector<float>& gamma,
+    int numTokens, int hiddenDim,  float epsilon)
+{
+    if (numTokens <= 0 || hiddenDim <= 0)
+    {
+        throw invalid_argument("Invalid RMSNorm dimensions");
+    }
+
+    if (input.size() != static_cast<size_t>(numTokens) * hiddenDim)
+    {
+        throw invalid_argument( "Invalid input size");
+    }
+
+    if (gamma.size() != static_cast<size_t>(hiddenDim))
+    {
+        throw invalid_argument( "Invalid gamma size");
+    }
+
+    if (!isfinite(epsilon) || epsilon <= 0.0f)
+    {
+        throw invalid_argument("Invalid epsilon");
+    }
+
+    vector<float> output(input.size());
+
+    for (int token = 0; token < numTokens; token++)
+    {
+        size_t offset =static_cast<size_t>(token) * hiddenDim;
+
+        double sum = 0.0;
+
+        // Step 1: Sum of squares
+
+        for (int col = 0; col < hiddenDim; col++)
+        {
+            double value = input[offset + col];
+
+            sum += value * value;
+        }
+
+        // Step 2: Calculate mean
+
+        double mean = sum / hiddenDim;
+
+        // Step 3: Calculate RMS
+
+        double rms = sqrt(mean + epsilon);
+
+        // Step 4: Normalize and apply gamma
+
+        for (int col = 0; col < hiddenDim; col++)
+        {
+            output[offset + col] = static_cast<float>( (input[offset + col] / rms)
+                    * gamma[col]);
+        }
+    }
+
+    return output;
+}
+
+bool testRMSNormWeights()
+{
+    try
+    {
+        cout << "\nRMSNorm Weight Test" << endl;
+        cout << "----------------------------" << endl;
+
+        // Step 1: Read model configuration
+
+        ifstream configFile("models/smollm2-135m/config.json" );
+
+        if (!configFile.is_open())
+        {
+            throw runtime_error("Unable to open model configuration");
+        }
+
+        json config;
+
+        configFile >> config;
+
+        int hiddenDim = config.at("hidden_size").get<int>();
+
+        float epsilon = config.at("rms_norm_eps").get<float>();
+
+        cout << "Hidden dimension: " << hiddenDim << endl;
+
+        cout << "Epsilon: " << scientific << epsilon << defaultfloat << endl;
+
+        // Step 2: Load pretrained RMSNorm weights
+
+        WeightLoader loader("models/smollm2-135m/model.safetensors" );
+
+        string name = "model.layers.0.input_layernorm.weight";
+
+        if (!loader.hasTensor(name))
+        {
+            throw runtime_error( "RMSNorm weights not found" );
+        }
+
+        // Step 3: Retrieve metadata
+
+        const TensorMetadata& metadata = loader.getTensorMetadata(name);
+
+        cout << "\nTensor name: "<< metadata.name << endl;
+
+        cout << "Original dtype: "<< metadata.dtype << endl;
+
+        cout << "Shape: ";
+
+        for (int dim : metadata.shape)
+        {
+            cout << dim << " ";
+        }
+
+        cout << endl;
+
+        cout << "Total parameters: "<< metadata.getNumElements()<< endl;
+
+        cout << "Original storage: "<< metadata.getNumBytes()<< " bytes" << endl;
+
+        // Step 4: Extract numerical gamma values
+
+        vector<float> gamma = loader.loadTensor(name);
+
+        cout << "Converted storage: " << gamma.size() * sizeof(float)
+         << " bytes" << endl;
+
+        // Step 5: Validate the extracted data
+
+        if (hiddenDim != 576 || metadata.shape != vector<int>{hiddenDim} ||
+            gamma.size() != static_cast<size_t>(hiddenDim) ||
+            !isfinite(epsilon) ||  epsilon <= 0.0f)
+        {
+            return false;
+        }
+
+        for (float value : gamma)
+        {
+            if (!isfinite(value))
+            {
+                return false;
+            }
+        }
+
+        // Step 6: Print sample weights
+
+        cout << "\nFirst 10 Gamma values:" << endl;
+
+        cout << fixed << setprecision(8);
+
+        for (int i = 0; i < 10; i++)
+        {
+            cout << gamma[i] << " ";
+        }
+
+        cout << endl;
+
+        return true;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+bool testCPURMSNorm()
+{
+    try
+    {
+        cout << "\nCPU RMSNorm Test" << endl;
+        cout << "----------------------------" << endl;
+
+        // Step 1: Read model configuration
+
+        ifstream configFile("models/smollm2-135m/config.json");
+
+        if (!configFile.is_open())
+        {
+            throw runtime_error("Unable to open model configuration");
+        }
+
+        json config;
+
+        configFile >> config;
+
+        int hiddenDim =
+            config.at("hidden_size").get<int>();
+
+        int vocabSize =
+            config.at("vocab_size").get<int>();
+
+        float epsilon =
+            config.at("rms_norm_eps").get<float>();
+
+        // Step 2: Load token IDs
+
+        TokenLoader tokenLoader( "data/input_tokens.json",vocabSize);
+
+        const vector<int>& tokenIds =tokenLoader.getTokenIds();
+
+        int numTokens = static_cast<int>(tokenIds.size());
+
+        // Step 3: Load pretrained weights
+
+        WeightLoader loader("models/smollm2-135m/model.safetensors");
+
+        string embeddingName = "model.embed_tokens.weight";
+
+        string rmsNormName = "model.layers.0.input_layernorm.weight";
+
+        if (loader.getTensorMetadata(embeddingName).shape
+            != vector<int>{vocabSize, hiddenDim} ||
+            loader.getTensorMetadata(rmsNormName).shape
+            != vector<int>{hiddenDim})
+        {
+            throw runtime_error( "Unexpected model weight shape");
+        }
+
+        vector<float> embeddingWeights = loader.loadTensor(embeddingName);
+
+        vector<float> gamma =loader.loadTensor(rmsNormName);
+
+        // Step 4: Perform embedding lookup
+
+        vector<float> input =
+            cpuEmbeddingLookup( tokenIds, embeddingWeights, hiddenDim);
+
+        // Step 5: Apply RMSNorm
+
+        vector<float> output =
+            cpuRMSNorm(
+                input,
+                gamma,
+                numTokens,
+                hiddenDim,
+                epsilon
+            );
+
+        // Step 6: Display results
+
+        cout << "Prompt: "
+             << tokenLoader.getPrompt() << endl;
+
+        cout << "Number of tokens: "
+             << numTokens << endl;
+
+        cout << "Hidden dimension: "
+             << hiddenDim << endl;
+
+        cout << "Gamma elements: "
+             << gamma.size() << endl;
+
+        cout << "Input elements: "
+             << input.size() << endl;
+
+        cout << "Output elements: "
+             << output.size() << endl;
+
+        cout << "Output shape: "
+             << numTokens << " x "
+             << hiddenDim << endl;
+
+        cout << fixed << setprecision(8);
+
+        for (int token = 0; token < numTokens; token++)
+        {
+            size_t offset =
+                static_cast<size_t>(token) * hiddenDim;
+
+            cout << "\nToken ID: "
+                 << tokenIds[token] << endl;
+
+            cout << "Before RMSNorm:" << endl;
+
+            for (int col = 0; col < 5; col++)
+            {
+                cout << input.at(offset + col)
+                     << " ";
+            }
+
+            cout << endl;
+
+            cout << "After RMSNorm:" << endl;
+
+            for (int col = 0; col < 5; col++)
+            {
+                cout << output.at(offset + col)
+                     << " ";
+            }
+
+            cout << endl;
+        }
+
+        // Step 7: Validate output
+
+        if (input.size() != output.size())
+        {
+            return false;
+        }
+
+        for (float value : output)
+        {
+            if (!isfinite(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
+double benchmarkRMSNormKernel(
+    const float* input,
+    const float* gamma,
+    float* output,
+    int numTokens,
+    int hiddenDim,
+    float epsilon,
+    int threadsPerBlock
+)
+{
+    const int warmupRuns = 20;
+    const int benchmarkRuns = 1000;
+
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+
+    auto check = [](cudaError_t error)
+    {
+        if (error != cudaSuccess)
+        {
+            throw runtime_error(
+                cudaGetErrorString(error)
+            );
+        }
+    };
+
+    try
+    {
+        check(cudaEventCreate(&start));
+        check(cudaEventCreate(&stop));
+
+        // Step 1: Warm-up executions
+
+        for (int i = 0; i < warmupRuns; i++)
+        {
+            launchRMSNormKernel(
+                input,
+                gamma,
+                output,
+                numTokens,
+                hiddenDim,
+                epsilon,
+                threadsPerBlock
+            );
+        }
+
+        check(cudaDeviceSynchronize());
+
+        // Step 2: Start timing
+
+        check(cudaEventRecord(start));
+
+        // Step 3: Benchmark executions
+
+        for (int i = 0; i < benchmarkRuns; i++)
+        {
+            launchRMSNormKernel(
+                input,
+                gamma,
+                output,
+                numTokens,
+                hiddenDim,
+                epsilon,
+                threadsPerBlock
+            );
+        }
+
+        // Step 4: Stop timing
+
+        check(cudaEventRecord(stop));
+
+        check(cudaEventSynchronize(stop));
+
+        // Step 5: Calculate execution time
+
+        float totalTimeMs = 0.0f;
+
+        check(cudaEventElapsedTime(
+            &totalTimeMs,
+            start,
+            stop
+        ));
+
+        double averageTimeUs =
+            (totalTimeMs * 1000.0) / benchmarkRuns;
+
+        // Step 6: Release CUDA events
+
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+
+        return averageTimeUs;
+    }
+    catch (...)
+    {
+        if (start != nullptr)
+        {
+            cudaEventDestroy(start);
+        }
+
+        if (stop != nullptr)
+        {
+            cudaEventDestroy(stop);
+        }
+
+        throw;
+    }
+}
+
+bool testGPURMSNorm()
+{
+    try
+    {
+        cout << "\nGPU RMSNorm Pipeline Test" << endl;
+        cout << "----------------------------" << endl;
+
+        // Step 1: Read model configuration
+
+        ifstream configFile("models/smollm2-135m/config.json");
+
+        if (!configFile.is_open())
+        {
+            throw runtime_error("Unable to open model configuration");
+        }
+
+        json config;
+
+        configFile >> config;
+
+        int hiddenDim = config.at("hidden_size").get<int>();
+
+        int vocabSize = config.at("vocab_size").get<int>();
+
+        float epsilon = config.at("rms_norm_eps").get<float>();
+
+        // Step 2: Load token IDs
+
+        TokenLoader tokenLoader("data/input_tokens.json", vocabSize);
+
+        const vector<int>& tokenIds = tokenLoader.getTokenIds();
+
+        int numTokens = static_cast<int>(tokenIds.size());
+
+        // Step 3: Load pretrained weights
+
+        WeightLoader loader("models/smollm2-135m/model.safetensors");
+
+        ModelWeights weights;
+
+        string embeddingName = "model.embed_tokens.weight";
+
+        string rmsNormName = "model.layers.0.input_layernorm.weight";
+
+        weights.loadWeight(loader, embeddingName);
+
+        weights.loadWeight(loader, rmsNormName);
+
+        Tensor& embeddingMatrix = weights.get(embeddingName);
+
+        Tensor& gamma = weights.get(rmsNormName);
+
+        if (embeddingMatrix.getShape() != vector<int>{vocabSize, hiddenDim} ||
+            gamma.getShape() != vector<int>{hiddenDim})
+        {
+            throw runtime_error("Invalid model weight dimensions");
+        }
+
+        // Step 4: Allocate intermediate GPU tensors
+
+        Tensor embeddingOutput({numTokens, hiddenDim});
+
+        Tensor rmsNormOutput({numTokens, hiddenDim});
+
+        // Step 5: Allocate GPU token IDs
+
+        int* rawTokenIds = nullptr;
+
+        size_t bytes = tokenIds.size() * sizeof(int);
+
+        if (cudaMalloc(&rawTokenIds, bytes)!= cudaSuccess)
+        {
+            throw runtime_error("GPU token allocation failed");
+        }
+
+        unique_ptr<int, decltype(&cudaFree)> d_tokenIds(rawTokenIds, cudaFree);
+
+        // Step 6: Transfer token IDs
+
+        if (cudaMemcpy(
+                d_tokenIds.get(),
+                tokenIds.data(),
+                bytes,
+                cudaMemcpyHostToDevice
+            ) != cudaSuccess)
+        {
+            throw runtime_error("Token transfer failed");
+        }
+
+        // Step 7: Launch embedding kernel
+
+        launchEmbeddingKernel(
+            d_tokenIds.get(),
+            embeddingMatrix.getData(),
+            embeddingOutput.getData(),
+            numTokens,
+            hiddenDim,
+            256
+        );
+
+        // Step 8: Launch RMSNorm kernel
+
+        launchRMSNormKernel(
+            embeddingOutput.getData(),
+            gamma.getData(),
+            rmsNormOutput.getData(),
+            numTokens,
+            hiddenDim,
+            epsilon,
+            256
+        );
+
+        // Step 9: Wait for GPU execution
+
+        cudaError_t error = cudaDeviceSynchronize();
+
+        if (error != cudaSuccess)
+        {
+            throw runtime_error(
+                cudaGetErrorString(error)
+            );
+        }
+
+        // Step 10: Copy results for inspection
+
+        vector<float> before = embeddingOutput.copyToHost();
+
+        vector<float> after = rmsNormOutput.copyToHost();
+
+        // Load CPU reference weights
+
+        vector<float> cpuEmbeddingWeights =  loader.loadTensor(embeddingName);
+
+        vector<float> cpuGamma = loader.loadTensor(rmsNormName);
+
+        // CPU embedding lookup
+
+        vector<float> cpuInput = cpuEmbeddingLookup( tokenIds, cpuEmbeddingWeights,
+                hiddenDim);
+
+        // CPU RMSNorm calculation
+
+        vector<float> cpuResult =
+            cpuRMSNorm(
+                cpuInput,
+                cpuGamma,
+                numTokens,
+                hiddenDim,
+                epsilon
+            );
+
+        // Validate tensor sizes and embedding lookup
+
+        if (cpuResult.size() != after.size())
+        {
+            throw runtime_error("CPU and GPU output size mismatch");
+        }
+
+        if (cpuInput != before)
+        {
+            throw runtime_error("CPU and GPU embedding mismatch");
+        }
+
+        // Numerical verification
+
+        double atol = 1e-6;
+        double rtol = 1e-5;
+
+        vector<int> configurations = {
+            64, 128, 256, 512
+        };
+
+        double bestTime = numeric_limits<double>::max();
+
+        int bestThreads = 0;
+
+        bool allConfigurationsPassed = true;
+
+        int trials = 5;
+
+        cout << "\nRMSNorm Kernel Configuration Benchmark"
+            << endl;
+
+        cout << "------------------------------------------"
+            << endl;
+
+        for (int threads : configurations)
+        {
+            vector<double> timings;
+
+            // Reset output memory
+
+            cudaError_t resetError = cudaMemset(
+                rmsNormOutput.getData(),
+                0xFF,
+                rmsNormOutput.getNumBytes()
+            );
+
+            if (resetError != cudaSuccess)
+            {
+                throw runtime_error(
+                    cudaGetErrorString(resetError)
+                );
+            }
+
+            // Benchmark each configuration
+
+            for (int trial = 0; trial < trials; trial++)
+            {
+                double time = benchmarkRMSNormKernel(
+                    embeddingOutput.getData(),
+                    gamma.getData(),
+                    rmsNormOutput.getData(),
+                    numTokens,
+                    hiddenDim,
+                    epsilon,
+                    threads
+                );
+
+                timings.push_back(time);
+            }
+
+            // Retrieve GPU results
+
+            vector<float> gpuResult =
+                rmsNormOutput.copyToHost();
+
+            bool correct =
+                gpuResult.size() == cpuResult.size();
+
+            double configurationMaxError = 0.0;
+
+            // Verify numerical correctness
+
+            if (correct)
+            {
+                for (size_t i = 0; i < cpuResult.size(); i++)
+                {
+                    double cpuValue = cpuResult[i];
+
+                    double gpuValue = gpuResult[i];
+
+                    if (!isfinite(cpuValue) ||
+                        !isfinite(gpuValue))
+                    {
+                        correct = false;
+                        break;
+                    }
+
+                    double error =
+                        abs(cpuValue - gpuValue);
+
+                    double tolerance =
+                        atol + rtol * abs(cpuValue);
+
+                    configurationMaxError =
+                        max(configurationMaxError, error);
+
+                    if (error > tolerance)
+                    {
+                        correct = false;
+                    }
+                }
+            }
+
+            if (!correct)
+            {
+                allConfigurationsPassed = false;
+            }
+
+            // Calculate timing statistics
+
+            sort(timings.begin(), timings.end());
+
+            double medianTime =
+                timings[timings.size() / 2];
+
+            double minTime = timings.front();
+
+            double maxTime = timings.back();
+
+            size_t sharedMemory =
+                threads * sizeof(float);
+
+            // Display results
+
+            cout << fixed << setprecision(4);
+
+            cout << "Threads: " << threads
+                << " | Shared: " << sharedMemory << " B"
+                << " | Median: " << medianTime << " us"
+                << " | Min: " << minTime << " us"
+                << " | Max: " << maxTime << " us"
+                << " | Error: " << scientific
+                << configurationMaxError
+                << " | " << (correct ? "PASS" : "FAIL")
+                << endl;
+
+            // Select fastest valid configuration
+
+            if (correct && medianTime < bestTime)
+            {
+                bestTime = medianTime;
+
+                bestThreads = threads;
+            }
+        }
+
+        if (bestThreads == 0)
+        {
+            throw runtime_error(
+                "No valid RMSNorm configuration"
+            );
+        }
+
+        cout << fixed << setprecision(4);
+
+        cout << "\nBest RMSNorm configuration: "
+            << bestThreads
+            << " threads per block" << endl;
+
+        cout << "Best median execution time: "
+            << bestTime << " us" << endl;
+
+        double maxError = 0.0;
+        double totalError = 0.0;
+
+        size_t mismatches = 0;
+
+        for (size_t i = 0; i < cpuResult.size(); i++)
+        {
+            double cpuValue = cpuResult[i];
+
+            double gpuValue = after[i];
+
+            if (!isfinite(cpuValue) || !isfinite(gpuValue))
+            {
+                throw runtime_error(
+                    "Non-finite RMSNorm result"
+                );
+            }
+
+            double error = abs(cpuValue - gpuValue);
+
+            double tolerance = atol + rtol * abs(cpuValue);
+
+            totalError += error;
+
+            if (error > maxError)
+            {
+                maxError = error;
+            }
+
+            if (error > tolerance)
+            {
+                if (mismatches < 5)
+                {
+                    cout << "Mismatch at index: "
+                        << i << endl;
+
+                    cout << "CPU: "
+                        << cpuValue << endl;
+
+                    cout << "GPU: "
+                        << gpuValue << endl;
+
+                    cout << "Error: "
+                        << error << endl;
+                }
+
+                mismatches++;
+            }
+        }
+
+        double meanError =
+            totalError / cpuResult.size();
+
+        cout << "\nRMSNorm Correctness Verification"
+            << endl;
+
+        cout << "----------------------------" << endl;
+
+        cout << "CPU elements: "
+            << cpuResult.size() << endl;
+
+        cout << "GPU elements: "
+            << after.size() << endl;
+
+        cout << "Total comparisons: "
+            << cpuResult.size() << endl;
+
+        cout << scientific << setprecision(8);
+
+        cout << "Maximum absolute error: "
+            << maxError << endl;
+
+        cout << "Mean absolute error: "
+            << meanError << endl;
+
+        cout << "Absolute tolerance: "
+            << atol << endl;
+
+        cout << "Relative tolerance: "
+            << rtol << endl;
+
+        cout << defaultfloat;
+
+        cout << "Total mismatches: "
+            << mismatches << endl;
+
+        cout << "Prompt: "
+             << tokenLoader.getPrompt() << endl;
+
+        cout << "Number of tokens: "
+             << numTokens << endl;
+
+        cout << "Hidden dimension: "
+             << hiddenDim << endl;
+
+        cout << "Loaded GPU weights: "
+             << weights.getWeightCount() << endl;
+
+        cout << "Embedding output elements: "
+             << embeddingOutput.getNumElements()
+             << endl;
+
+        cout << "RMSNorm output elements: "
+             << rmsNormOutput.getNumElements()
+             << endl;
+
+        cout << "Embedding GPU address: "
+             << embeddingOutput.getData() << endl;
+
+        cout << "RMSNorm GPU address: "
+             << rmsNormOutput.getData() << endl;
+
+        cout << fixed << setprecision(8);
+
+        for (int token = 0; token < numTokens; token++)
+        {
+            size_t offset =
+                static_cast<size_t>(token) * hiddenDim;
+
+            cout << "\nToken ID: "
+                 << tokenIds[token] << endl;
+
+            cout << "Before RMSNorm:" << endl;
+
+            for (int col = 0; col < 5; col++)
+            {
+                cout << before.at(offset + col)
+                     << " ";
+            }
+
+            cout << endl;
+
+            cout << "After RMSNorm:" << endl;
+
+            for (int col = 0; col < 5; col++)
+            {
+                cout << after.at(offset + col)
+                     << " ";
+            }
+
+            cout << endl;
+        }
+
+        // Step 11: Basic validation
+
+        for (float value : after)
+        {
+            if (!isfinite(value))
+            {
+                return false;
+            }
+        }
+
+        return
+            before.size() == after.size() && weights.getWeightCount() == 2 &&
+            rmsNormOutput.getShape() == vector<int>{numTokens, hiddenDim} &&
+            mismatches == 0 && allConfigurationsPassed;
+    }
+    catch (const exception& e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        return false;
+    }
+}
+
 int main()
 {
     cout << "AdaptiveCUDA Component Tests" << endl;
@@ -1687,37 +2611,43 @@ int main()
     bool test19 = testInvalidTokens(
     "data/negative_token.json",
     "Token ID out of vocabulary range"
-);
+    );
 
-bool test20 = testInvalidTokens(
-    "data/out_of_range_token.json",
-    "Token ID out of vocabulary range"
-);
+    bool test20 = testInvalidTokens(
+        "data/out_of_range_token.json",
+        "Token ID out of vocabulary range"
+    );
 
-bool test21 = testInvalidTokens(
-    "data/empty_tokens.json",
-    "Invalid or empty token array"
-);
+    bool test21 = testInvalidTokens(
+        "data/empty_tokens.json",
+        "Invalid or empty token array"
+    );
 
-bool test22 = testInvalidTokens(
-    "data/invalid_count.json",
-    "Token count mismatch"
-);
+    bool test22 = testInvalidTokens(
+        "data/invalid_count.json",
+        "Token count mismatch"
+    );
 
-bool test23 = testInvalidTokens(
-    "data/invalid_token_type.json",
-    "Token ID must be an integer"
-);
+    bool test23 = testInvalidTokens(
+        "data/invalid_token_type.json",
+        "Token ID must be an integer"
+    );
 
-bool test24 = testEmbeddingMatrix();
+    bool test24 = testEmbeddingMatrix();
 
-bool test25 = testGPUEmbeddingMatrix();
+    bool test25 = testGPUEmbeddingMatrix();
 
-bool test26 = testEmbeddingVerification();
+    bool test26 = testEmbeddingVerification();
 
-bool test27 = testGPUTokenTransfer();
+    bool test27 = testGPUTokenTransfer();
 
-bool test28 = testEmbeddingLookup();
+    bool test28 = testEmbeddingLookup();
+
+    bool test29 = testRMSNormWeights();
+
+    bool test30 = testCPURMSNorm();
+
+    bool test31 = testGPURMSNorm();
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -1806,12 +2736,22 @@ bool test28 = testEmbeddingLookup();
     cout << "CUDA embedding lookup: "
      << (test28 ? "PASSED" : "FAILED") << endl;
 
+    cout << "RMSNorm weight extraction: "
+     << (test29 ? "PASSED" : "FAILED") << endl;
+
+    cout << "CPU RMSNorm test: "
+     << (test30 ? "PASSED" : "FAILED") << endl;
+
+    cout << "GPU RMSNorm pipeline test: "
+     << (test31 ? "PASSED" : "FAILED") << endl;
+
     if (test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
     test9 && test10 && test11 && test12 &&
     test13 && test14 && test15 && test16 &&
     test17 && test18 && test19 && test20 &&
-    test21 && test22 && test23 && test24 && test25 && test26 &&test27 && test28) 
+    test21 && test22 && test23 && test24 && test25 && test26 &&test27 && test28 
+    &&test29 &&test30 && test31)  
     {
         cout << "All component tests passed." << endl;
         return 0;

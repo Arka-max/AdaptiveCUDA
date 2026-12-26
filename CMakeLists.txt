@@ -22,6 +22,7 @@ add_executable(AdaptiveCUDA
     src/models/token_loader.cpp
     src/kernels/embedding.cu
     src/kernels/rmsnorm.cu
+    src/kernels/linear.cu
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

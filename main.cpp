@@ -17,6 +17,8 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include "adaptivecuda/rmsnorm.h"
+#include "adaptivecuda/linear.h"
+#include <functional>
 
 using namespace std;
 
@@ -2571,6 +2573,357 @@ bool testGPURMSNorm()
     }
 }
 
+// Week 2 Day 5
+vector<float> cpuLinearProjection(const vector<float>& input, const vector<float>& weight,
+    int numTokens, int inputDim, int outputDim)
+{
+    if (numTokens <= 0 || inputDim <= 0 || outputDim <= 0 ||
+        input.size() != size_t(numTokens) * inputDim ||
+        weight.size() != size_t(outputDim) * inputDim)
+    {
+        throw invalid_argument("Invalid linear projection shape");
+    }
+
+    vector<float> output(size_t(numTokens) * outputDim);
+    for (int row = 0; row < numTokens; row++)
+    {
+        for (int col = 0; col < outputDim; col++)
+        {
+            // W is stored as [outputDim, inputDim]. Its rows are columns of W^T.
+            double sum = 0.0;
+            for (int i = 0; i < inputDim; i++)
+            {
+                sum += double(input[row * inputDim + i]) * weight[col * inputDim + i];
+            }
+            output[row * outputDim + col] = float(sum);
+        }
+    }
+    return output;
+}
+
+void checkCuda(cudaError_t error)
+{
+    if (error != cudaSuccess)
+    {
+        throw runtime_error(cudaGetErrorString(error));
+    }
+}
+
+bool compareResults(const string& name, const vector<float>& expected,
+    const vector<float>& actual)
+{
+    if (expected.empty() || expected.size() != actual.size())
+    {
+        throw runtime_error("Result size mismatch for " + name);
+    }
+
+    double total = 0.0;
+    double maximum = 0.0;
+    int mismatches = 0;
+    size_t count = 0;
+    for (size_t i = 0; i < expected.size(); i++)
+    {
+        if (!isfinite(expected[i]) || !isfinite(actual[i]))
+        {
+            mismatches++;
+            continue;
+        }
+        double error = abs(double(expected[i]) - actual[i]);
+        maximum = max(maximum, error);
+        total += error;
+        count++;
+        if (error > 0.0001 + 0.0001 * abs(expected[i]))
+        {
+            mismatches++;
+        }
+    }
+    bool passed = count > 0 && mismatches == 0;
+    cout << name << scientific << setprecision(4) << " max=" << maximum
+         << " mean=" << total / max(size_t(1), count) << " mismatches=" << mismatches
+         << (passed ? " PASS" : " FAIL") << defaultfloat << endl;
+    return passed;
+}
+
+// The callback contains only launches. Copies and comparisons happen outside timing.
+double benchmarkKernel(const function<void()>& launch)
+{
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    vector<double> times;
+    try
+    {
+        checkCuda(cudaEventCreate(&start));
+        checkCuda(cudaEventCreate(&stop));
+        for (int trial = 0; trial < 5; trial++)
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                launch();
+            }
+            checkCuda(cudaDeviceSynchronize());
+            checkCuda(cudaEventRecord(start));
+            for (int i = 0; i < 1000; i++)
+            {
+                launch();
+            }
+            checkCuda(cudaEventRecord(stop));
+            checkCuda(cudaEventSynchronize(stop));
+            float milliseconds = 0;
+            checkCuda(cudaEventElapsedTime(&milliseconds, start, stop));
+            times.push_back(milliseconds * 1000.0 / 1000);
+        }
+    }
+    catch (...)
+    {
+        if (start) cudaEventDestroy(start);
+        if (stop) cudaEventDestroy(stop);
+        throw;
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    sort(times.begin(), times.end());
+    cout << "  us median/min/max " << times[2] << "/" << times.front()
+         << "/" << times.back() << endl;
+    return times[2];
+}
+
+bool testGPULinearProjection(const string& name, Tensor& input, Tensor& weight,
+    Tensor& output, const vector<float>& expected, bool benchmark)
+{
+    int numTokens = input.getShape().at(0);
+    int inputDim = input.getShape().at(1);
+    int outputDim = weight.getShape().at(0);
+    if (input.getShape().size() != 2 ||
+        weight.getShape() != vector<int>{outputDim, inputDim} ||
+        output.getShape() != vector<int>{numTokens, outputDim})
+    {
+        throw invalid_argument("Incompatible GPU linear shapes");
+    }
+    cout << name << " input [" << numTokens << "," << inputDim << "] weight ["
+         << outputDim << "," << inputDim << "] output [" << numTokens
+         << "," << outputDim << "]" << endl;
+
+    bool passed = true;
+    double best = numeric_limits<double>::infinity();
+    string winner = "none";
+    for (int tile : {0, 8, 16, 32})
+    {
+        string label = "naive 16x16";
+        int threads = 256;
+        if (tile != 0)
+        {
+            label = "tiled " + to_string(tile) + "x" + to_string(tile);
+            threads = tile * tile;
+        }
+        auto launch = [&]()
+        {
+            if (tile == 0)
+            {
+                launchNaiveLinearKernel(input.getData(), weight.getData(),
+                    output.getData(), numTokens, inputDim, outputDim);
+            }
+            else
+            {
+                launchTiledLinearKernel(input.getData(), weight.getData(),
+                    output.getData(), numTokens, inputDim, outputDim, tile);
+            }
+        };
+        launch();
+        cout << threads << " threads shared=" << 2 * tile * tile * sizeof(float) << " B ";
+        bool valid = compareResults(label, expected, output.copyToHost());
+        passed &= valid;
+        if (benchmark && valid)
+        {
+            double time = benchmarkKernel(launch);
+            if (time < best)
+            {
+                best = time;
+                winner = label;
+            }
+        }
+    }
+    if (benchmark)
+    {
+        cout << "Best " << name << " " << winner << " " << best << " us" << endl;
+    }
+    return passed;
+}
+
+bool testCPULinearProjection()
+{
+    vector<float> input = {1, 2, 3, 4, 5, 6};
+    vector<float> weight = {1, 0, -1, 2, 1, 0};
+    vector<float> expected = {-2, 4, -2, 13};
+    bool passed = compareResults("CPU manual", expected,
+        cpuLinearProjection(input, weight, 2, 3, 2));
+    Tensor x({2, 3}), w({2, 3}), y({2, 2});
+    x.copyFromHost(input);
+    w.copyFromHost(weight);
+    passed &= testGPULinearProjection("Manual", x, w, y, expected, false);
+
+    try
+    {
+        cpuLinearProjection(input, weight, 2, 4, 2);
+        return false;
+    }
+    catch (const invalid_argument&) {}
+    try
+    {
+        testGPULinearProjection("Invalid", x, y, y, expected, false);
+        return false;
+    }
+    catch (const invalid_argument&) {}
+    cout << "Invalid linear shapes PASS" << endl;
+
+    input.resize(35 * 37);
+    weight.resize(19 * 37);
+    for (int i = 0; i < int(input.size()); i++)
+    {
+        input[i] = (i % 23 - 11) / 13.0f;
+    }
+    for (int i = 0; i < int(weight.size()); i++)
+    {
+        weight[i] = (i % 17 - 8) / 9.0f;
+    }
+    Tensor a({35, 37}), b({19, 37}), c({35, 19});
+    a.copyFromHost(input);
+    b.copyFromHost(weight);
+    passed &= testGPULinearProjection("Rectangular", a, b, c,
+        cpuLinearProjection(input, weight, 35, 37, 19), false);
+    return passed;
+}
+
+Tensor& loadProjection(const WeightLoader& loader, ModelWeights& weights,
+    const string& projection, int outputDim, int inputDim)
+{
+    string name = "model.layers.0.self_attn." + projection + "_proj.weight";
+    if (loader.getTensorMetadata(name).shape != vector<int>{outputDim, inputDim})
+    {
+        throw runtime_error("Unexpected weight shape for " + name);
+    }
+    weights.loadWeight(loader, name);
+    Tensor& weight = weights.get(name);
+    vector<float> values = weight.copyToHost();
+    cout << name << " [" << outputDim << "," << inputDim << "] "
+         << weight.getNumElements() << " parameters, GPU " << weight.getNumBytes()
+         << " bytes, first values ";
+    for (size_t i = 0; i < 5 && i < values.size(); i++)
+    {
+        cout << values[i] << " ";
+    }
+    cout << endl;
+    return weight;
+}
+
+bool testAttentionHeadLayout(int numHeads, int numKVHeads, int headDim)
+{
+    if (numKVHeads <= 0 || numHeads <= 0 || numHeads % numKVHeads || headDim <= 0)
+    {
+        throw invalid_argument("Invalid grouped-query layout");
+    }
+    cout << "Query to KV head mapping ";
+    for (int queryHead = 0; queryHead < numHeads; queryHead++)
+    {
+        int kvHead = queryHead / (numHeads / numKVHeads);
+        cout << queryHead << "->" << kvHead << " ";
+        if (kvHead != queryHead * numKVHeads / numHeads)
+        {
+            return false;
+        }
+    }
+    cout << "headDim=" << headDim << endl;
+    return true;
+}
+
+bool testPretrainedQKVProjection()
+{
+    ifstream configFile("models/smollm2-135m/config.json");
+    json config;
+    configFile >> config;
+    int hiddenDim = config.at("hidden_size");
+    int vocabSize = config.at("vocab_size");
+    int numHeads = config.at("num_attention_heads");
+    int numKVHeads = config.at("num_key_value_heads");
+    float epsilon = config.at("rms_norm_eps");
+    if (numHeads <= 0 || hiddenDim % numHeads != 0)
+    {
+        throw invalid_argument("Invalid head dimensions");
+    }
+    int headDim = hiddenDim / numHeads;
+    bool passed = testAttentionHeadLayout(numHeads, numKVHeads, headDim);
+    int kvDim = numKVHeads * headDim;
+
+    TokenLoader tokens("data/input_tokens.json", vocabSize);
+    int numTokens = int(tokens.getTokenCount());
+    WeightLoader loader("models/smollm2-135m/model.safetensors");
+    ModelWeights weights;
+    string embeddingName = "model.embed_tokens.weight";
+    string gammaName = "model.layers.0.input_layernorm.weight";
+    weights.loadWeight(loader, embeddingName);
+    weights.loadWeight(loader, gammaName);
+    Tensor& embedding = weights.get(embeddingName);
+    Tensor& gamma = weights.get(gammaName);
+    if (embedding.getShape() != vector<int>{vocabSize, hiddenDim} ||
+        gamma.getShape() != vector<int>{hiddenDim})
+    {
+        throw runtime_error("Invalid embedding or gamma shape");
+    }
+
+    int* rawIds = nullptr;
+    checkCuda(cudaMalloc(&rawIds, numTokens * sizeof(int)));
+    unique_ptr<int, decltype(&cudaFree)> ids(rawIds, cudaFree);
+    checkCuda(cudaMemcpy(ids.get(), tokens.getTokenIds().data(),
+        numTokens * sizeof(int), cudaMemcpyHostToDevice));
+
+    Tensor embedded({numTokens, hiddenDim}), normalized({numTokens, hiddenDim});
+    launchEmbeddingKernel(ids.get(), embedding.getData(), embedded.getData(),
+        numTokens, hiddenDim);
+    launchRMSNormKernel(embedded.getData(), gamma.getData(), normalized.getData(),
+        numTokens, hiddenDim, epsilon);
+
+    vector<float> cpuEmbedded = cpuEmbeddingLookup(tokens.getTokenIds(),
+        loader.loadTensor(embeddingName), hiddenDim);
+    vector<float> cpuNormalized = cpuRMSNorm(cpuEmbedded, loader.loadTensor(gammaName),
+        numTokens, hiddenDim, epsilon);
+    passed &= compareResults("Embedding", cpuEmbedded, embedded.copyToHost());
+    passed &= compareResults("RMSNorm", cpuNormalized, normalized.copyToHost());
+
+    // Each contiguous group of headDim columns is one head. No reshape copy.
+    Tensor& qWeight = loadProjection(loader, weights, "q", hiddenDim, hiddenDim);
+    Tensor q({numTokens, hiddenDim});
+    vector<float> cpuQ = cpuLinearProjection(cpuNormalized,
+        loader.loadTensor("model.layers.0.self_attn.q_proj.weight"), numTokens, hiddenDim, hiddenDim);
+    passed &= testGPULinearProjection("Q", normalized, qWeight, q, cpuQ, true);
+
+    Tensor& kWeight = loadProjection(loader, weights, "k", kvDim, hiddenDim);
+    Tensor k({numTokens, kvDim});
+    vector<float> cpuK = cpuLinearProjection(cpuNormalized,
+        loader.loadTensor("model.layers.0.self_attn.k_proj.weight"), numTokens, hiddenDim, kvDim);
+    passed &= testGPULinearProjection("K", normalized, kWeight, k, cpuK, true);
+
+    Tensor& vWeight = loadProjection(loader, weights, "v", kvDim, hiddenDim);
+    Tensor v({numTokens, kvDim});
+    vector<float> cpuV = cpuLinearProjection(cpuNormalized,
+        loader.loadTensor("model.layers.0.self_attn.v_proj.weight"), numTokens, hiddenDim, kvDim);
+    passed &= testGPULinearProjection("V", normalized, vWeight, v, cpuV, true);
+    return passed;
+}
+
+bool testLayerZero()
+{
+    try
+    {
+        bool passed = testCPULinearProjection();
+        passed &= testPretrainedQKVProjection();
+        return passed;
+    }
+    catch (const exception& error)
+    {
+        cerr << "Layer zero test failed: " << error.what() << endl;
+        return false;
+    }
+}
+
 int main()
 {
     cout << "AdaptiveCUDA Component Tests" << endl;
@@ -2648,6 +3001,7 @@ int main()
     bool test30 = testCPURMSNorm();
 
     bool test31 = testGPURMSNorm();
+    bool test32 = testLayerZero();
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -2745,7 +3099,9 @@ int main()
     cout << "GPU RMSNorm pipeline test: "
      << (test31 ? "PASSED" : "FAILED") << endl;
 
-    if (test1 && test2 && test3 && test4 &&
+    cout << "Layer zero projections: " << (test32 ? "PASSED" : "FAILED") << endl;
+
+    if (test32 && test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
     test9 && test10 && test11 && test12 &&
     test13 && test14 && test15 && test16 &&

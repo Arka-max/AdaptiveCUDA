@@ -23,6 +23,9 @@ add_executable(AdaptiveCUDA
     src/kernels/embedding.cu
     src/kernels/rmsnorm.cu
     src/kernels/linear.cu
+    src/kernels/rope.cu
+    src/kernels/attention.cu
+    src/kernels/softmax.cu
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

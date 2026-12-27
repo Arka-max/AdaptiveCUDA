@@ -18,6 +18,9 @@
 #include <nlohmann/json.hpp>
 #include "adaptivecuda/rmsnorm.h"
 #include "adaptivecuda/linear.h"
+#include "adaptivecuda/rope.h"
+#include "adaptivecuda/attention.h"
+#include "adaptivecuda/softmax.h"
 #include <functional>
 
 using namespace std;
@@ -2610,7 +2613,7 @@ void checkCuda(cudaError_t error)
 }
 
 bool compareResults(const string& name, const vector<float>& expected,
-    const vector<float>& actual)
+    const vector<float>& actual, bool maskedScores = false)
 {
     if (expected.empty() || expected.size() != actual.size())
     {
@@ -2623,6 +2626,11 @@ bool compareResults(const string& name, const vector<float>& expected,
     size_t count = 0;
     for (size_t i = 0; i < expected.size(); i++)
     {
+        if (maskedScores && expected[i] == -numeric_limits<float>::infinity()
+            && actual[i] == expected[i])
+        {
+            continue;
+        }
         if (!isfinite(expected[i]) || !isfinite(actual[i]))
         {
             mismatches++;
@@ -2835,7 +2843,244 @@ bool testAttentionHeadLayout(int numHeads, int numKVHeads, int headDim)
     return true;
 }
 
-bool testPretrainedQKVProjection()
+// Week 2 Day 6
+vector<float> cpuRoPE(const vector<float>& input, int numTokens, int numHeads,
+    int headDim, float theta, int startPosition)
+{
+    vector<float> output(input.size());
+    int halfDim = headDim / 2;
+    for (int token = 0; token < numTokens; token++)
+    {
+        for (int head = 0; head < numHeads; head++)
+        {
+            int offset = (token * numHeads + head) * headDim;
+            for (int i = 0; i < halfDim; i++)
+            {
+                double frequency = 1.0 / pow(double(theta), 2.0 * i / headDim);
+                double angle = (token + startPosition) * frequency;
+                double first = input[offset + i];
+                double second = input[offset + i + halfDim];
+                output[offset + i] = float(first * cos(angle) - second * sin(angle));
+                output[offset + i + halfDim] = float(first * sin(angle) + second * cos(angle));
+            }
+        }
+    }
+    return output;
+}
+
+vector<float> cpuAttentionScores(const vector<float>& q, const vector<float>& k,
+    int numTokens, int numHeads, int numKVHeads, int headDim)
+{
+    // Future entries retain -infinity, so exp(score - maximum) will be zero.
+    vector<float> scores(size_t(numHeads) * numTokens * numTokens,
+        -numeric_limits<float>::infinity());
+    for (int head = 0; head < numHeads; head++)
+    {
+        int kvHead = head / (numHeads / numKVHeads);
+        for (int row = 0; row < numTokens; row++)
+        {
+            for (int col = 0; col <= row; col++)
+            {
+                double sum = 0.0;
+                for (int i = 0; i < headDim; i++)
+                {
+                    float query = q[(row * numHeads + head) * headDim + i];
+                    float key = k[(col * numKVHeads + kvHead) * headDim + i];
+                    sum += double(query) * key;
+                }
+                scores[(head * numTokens + row) * numTokens + col] =
+                    float(sum / sqrt(double(headDim)));
+            }
+        }
+    }
+    return scores;
+}
+
+vector<float> cpuSoftmax(const vector<float>& scores, int rows, int cols)
+{
+    vector<float> probabilities(scores.size());
+    for (int row = 0; row < rows; row++)
+    {
+        int offset = row * cols;
+        double maximum = scores[offset];
+        for (int col = 1; col < cols; col++)
+        {
+            maximum = max(maximum, double(scores[offset + col]));
+        }
+        double sum = 0.0;
+        for (int col = 0; col < cols; col++)
+        {
+            sum += exp(scores[offset + col] - maximum);
+        }
+        for (int col = 0; col < cols; col++)
+        {
+            probabilities[offset + col] = float(exp(scores[offset + col] - maximum) / sum);
+        }
+    }
+    return probabilities;
+}
+
+vector<float> cpuAttentionOutput(const vector<float>& probabilities, const vector<float>& v,
+    int numTokens, int numHeads, int numKVHeads, int headDim)
+{
+    vector<float> output(size_t(numTokens) * numHeads * headDim);
+    for (int token = 0; token < numTokens; token++)
+    {
+        for (int head = 0; head < numHeads; head++)
+        {
+            int kvHead = head / (numHeads / numKVHeads);
+            for (int i = 0; i < headDim; i++)
+            {
+                double sum = 0.0;
+                for (int col = 0; col < numTokens; col++)
+                {
+                    float probability = probabilities[(head * numTokens + token) * numTokens + col];
+                    sum += double(probability) * v[(col * numKVHeads + kvHead) * headDim + i];
+                }
+                output[(token * numHeads + head) * headDim + i] = float(sum);
+            }
+        }
+    }
+    return output;
+}
+
+bool validProbabilities(const vector<float>& probabilities, int cols, bool causal)
+{
+    for (size_t row = 0; row < probabilities.size() / cols; row++)
+    {
+        double sum = 0.0;
+        for (int col = 0; col < cols; col++)
+        {
+            float p = probabilities[row * cols + col];
+            if (!isfinite(p) || p < 0 || (causal && col > int(row % cols) && p != 0))
+            {
+                return false;
+            }
+            sum += p;
+        }
+        if (abs(sum - 1.0) > 1e-5)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testRoPE()
+{
+    // With theta=16 and headDim=4 the two angles at position 1 are 1 and 0.25.
+    vector<float> input = {1, 0, 0, 1};
+    vector<float> rotated = {0.54030231f, -0.24740396f, 0.84147098f, 0.96891242f};
+    Tensor x({1, 4}), y({1, 4});
+    x.copyFromHost(input);
+    bool passed = true;
+    for (int position : {0, 1})
+    {
+        const vector<float>& expected = position == 0 ? input : rotated;
+        passed &= compareResults("CPU RoPE", expected, cpuRoPE(input, 1, 1, 4, 16, position));
+        launchRoPEKernel(x.getData(), y.getData(), 1, 1, 4, 16, position, 64);
+        passed &= compareResults("GPU RoPE", expected, y.copyToHost());
+    }
+    return passed;
+}
+
+bool testSoftmax()
+{
+    vector<float> input(2 * 1031);
+    for (int i = 0; i < int(input.size()); i++)
+    {
+        input[i] = (i < 1031 ? 10000.0f : -10000.0f) + i % 11;
+    }
+    Tensor x({2, 1031}), y({2, 1031});
+    x.copyFromHost(input);
+    vector<float> expected = cpuSoftmax(input, 2, 1031);
+    bool passed = validProbabilities(expected, 1031, false);
+    for (int threads : {64, 128, 256, 512})
+    {
+        launchSoftmaxKernel(x.getData(), y.getData(), 2, 1031, threads);
+        vector<float> actual = y.copyToHost();
+        passed &= validProbabilities(actual, 1031, false);
+        passed &= compareResults("Long softmax", expected, actual);
+    }
+    return passed;
+}
+
+bool testCausalMask(int numTokens)
+{
+    // Equal logits give prefix averages. Two query heads share each value head.
+    vector<float> queries(numTokens * 4, 1.0f);
+    vector<float> keys(numTokens * 2, 2.0f);
+    vector<float> values;
+    vector<float> expected;
+    for (int i = 1; i <= numTokens; i++)
+    {
+        values.push_back(float(i));
+        values.push_back(float(10 * i));
+        float mean = (i + 1) / 2.0f;
+        expected.insert(expected.end(), {mean, mean, 10 * mean, 10 * mean});
+    }
+    Tensor q({numTokens, 4}), k({numTokens, 2}), v({numTokens, 2});
+    Tensor scores({4, numTokens, numTokens}), probabilities({4, numTokens, numTokens});
+    Tensor output({numTokens, 4});
+    q.copyFromHost(queries);
+    k.copyFromHost(keys);
+    v.copyFromHost(values);
+    launchAttentionScoresKernel(q.getData(), k.getData(), scores.getData(),
+        numTokens, 4, 2, 1, 64);
+    launchSoftmaxKernel(scores.getData(), probabilities.getData(), 4 * numTokens, numTokens, 64);
+    launchAttentionOutputKernel(probabilities.getData(), v.getData(), output.getData(),
+        numTokens, 4, 2, 1, 64);
+
+    vector<float> cpuScores = cpuAttentionScores(queries, keys, numTokens, 4, 2, 1);
+    vector<float> cpuP = cpuSoftmax(cpuScores, 4 * numTokens, numTokens);
+    bool passed = compareResults("Masked scores", cpuScores, scores.copyToHost(), true);
+    passed &= validProbabilities(probabilities.copyToHost(), numTokens, true);
+    passed &= compareResults("Causal softmax", cpuP, probabilities.copyToHost());
+    passed &= compareResults("CPU prefix means", expected,
+        cpuAttentionOutput(cpuP, values, numTokens, 4, 2, 1));
+    passed &= compareResults("GPU prefix means", expected, output.copyToHost());
+    return passed;
+}
+
+bool benchmarkAttention(const string& name, const function<void(int)>& launch,
+    Tensor& output, const vector<float>& expected, bool masked = false,
+    int softmaxCols = 0, bool fullPipeline = false)
+{
+    double best = numeric_limits<double>::infinity();
+    int winner = 0;
+    bool passed = true;
+    for (int threads : {64, 128, 256, 512})
+    {
+        launch(threads);
+        vector<float> actual = output.copyToHost();
+        cout << threads << " threads ";
+        if (!fullPipeline)
+        {
+            size_t sharedBytes = softmaxCols ? threads * sizeof(float) : 0;
+            cout << "shared=" << sharedBytes << " B ";
+        }
+        bool valid = compareResults(name, expected, actual, masked);
+        if (softmaxCols && !validProbabilities(actual, softmaxCols, true))
+        {
+            cout << "Probability checks FAIL" << endl;
+            valid = false;
+        }
+        passed &= valid;
+        if (valid)
+        {
+            double time = benchmarkKernel([&]() { launch(threads); });
+            if (time < best)
+            {
+                best = time;
+                winner = threads;
+            }
+        }
+    }
+    cout << "Best " << name << " " << winner << " threads " << best << " us" << endl;
+    return passed;
+}
+
+bool testCompleteAttentionPipeline()
 {
     ifstream configFile("models/smollm2-135m/config.json");
     json config;
@@ -2906,6 +3151,89 @@ bool testPretrainedQKVProjection()
     vector<float> cpuV = cpuLinearProjection(cpuNormalized,
         loader.loadTensor("model.layers.0.self_attn.v_proj.weight"), numTokens, hiddenDim, kvDim);
     passed &= testGPULinearProjection("V", normalized, vWeight, v, cpuV, true);
+
+    // Day 6: keep the original projections intact for repeated measurements.
+    if (config.value("rope_interleaved", false) || !config.at("rope_scaling").is_null()
+        || headDim % 2 || config.value("attention_bias", false))
+    {
+        throw runtime_error("Expected unscaled rotate-half attention without bias");
+    }
+    float theta = config.at("rope_theta");
+    Tensor rotatedQ({numTokens, numHeads, headDim});
+    Tensor rotatedK({numTokens, numKVHeads, headDim});
+    Tensor scores({numHeads, numTokens, numTokens});
+    Tensor probabilities({numHeads, numTokens, numTokens});
+    Tensor context({numTokens, hiddenDim}), projected({numTokens, hiddenDim});
+    Tensor& oWeight = loadProjection(loader, weights, "o", hiddenDim, hiddenDim);
+
+    vector<float> cpuRotatedQ = cpuRoPE(cpuQ, numTokens, numHeads, headDim, theta, 0);
+    vector<float> cpuRotatedK = cpuRoPE(cpuK, numTokens, numKVHeads, headDim, theta, 0);
+    vector<float> cpuScores = cpuAttentionScores(cpuRotatedQ, cpuRotatedK,
+        numTokens, numHeads, numKVHeads, headDim);
+    vector<float> cpuP = cpuSoftmax(cpuScores, numHeads * numTokens, numTokens);
+    passed &= validProbabilities(cpuP, numTokens, true);
+    vector<float> cpuContext = cpuAttentionOutput(cpuP, cpuV,
+        numTokens, numHeads, numKVHeads, headDim);
+    vector<float> cpuProjected = cpuLinearProjection(cpuContext,
+        loader.loadTensor("model.layers.0.self_attn.o_proj.weight"),
+        numTokens, hiddenDim, hiddenDim);
+
+    auto rotateQ = [&](int threads)
+    {
+        launchRoPEKernel(q.getData(), rotatedQ.getData(), numTokens,
+            numHeads, headDim, theta, 0, threads);
+    };
+    auto rotateK = [&](int threads)
+    {
+        launchRoPEKernel(k.getData(), rotatedK.getData(), numTokens,
+            numKVHeads, headDim, theta, 0, threads);
+    };
+    auto calculateScores = [&](int threads)
+    {
+        launchAttentionScoresKernel(rotatedQ.getData(), rotatedK.getData(),
+            scores.getData(), numTokens, numHeads, numKVHeads, headDim, threads);
+    };
+    auto softmax = [&](int threads)
+    {
+        launchSoftmaxKernel(scores.getData(), probabilities.getData(),
+            numHeads * numTokens, numTokens, threads);
+    };
+    auto attentionOutput = [&](int threads)
+    {
+        launchAttentionOutputKernel(probabilities.getData(), v.getData(),
+            context.getData(), numTokens, numHeads, numKVHeads, headDim, threads);
+    };
+
+    passed &= benchmarkAttention("RoPE Q", rotateQ, rotatedQ, cpuRotatedQ);
+    passed &= benchmarkAttention("RoPE K", rotateK, rotatedK, cpuRotatedK);
+    passed &= benchmarkAttention("Scores", calculateScores, scores, cpuScores, true);
+    passed &= benchmarkAttention("Softmax", softmax, probabilities, cpuP, false, numTokens);
+    passed &= benchmarkAttention("Attention output", attentionOutput, context, cpuContext);
+    passed &= testGPULinearProjection("O", context, oWeight, projected, cpuProjected, true);
+
+    // Fixed linear tiles keep pipeline measurements independent of benchmark winners.
+    auto pipeline = [&](int threads)
+    {
+        launchEmbeddingKernel(ids.get(), embedding.getData(), embedded.getData(),
+            numTokens, hiddenDim, threads);
+        launchRMSNormKernel(embedded.getData(), gamma.getData(), normalized.getData(),
+            numTokens, hiddenDim, epsilon, threads);
+        launchTiledLinearKernel(normalized.getData(), qWeight.getData(), q.getData(),
+            numTokens, hiddenDim, hiddenDim, 16);
+        launchTiledLinearKernel(normalized.getData(), kWeight.getData(), k.getData(),
+            numTokens, hiddenDim, kvDim, 16);
+        launchTiledLinearKernel(normalized.getData(), vWeight.getData(), v.getData(),
+            numTokens, hiddenDim, kvDim, 16);
+        rotateQ(threads);
+        rotateK(threads);
+        calculateScores(threads);
+        softmax(threads);
+        attentionOutput(threads);
+        launchTiledLinearKernel(context.getData(), oWeight.getData(), projected.getData(),
+            numTokens, hiddenDim, hiddenDim, 16);
+    };
+    cout << "Pipeline: linear 16x16 shared=2048 B, RMSNorm and softmax shared=4 B/thread" << endl;
+    passed &= benchmarkAttention("Pipeline", pipeline, projected, cpuProjected, false, 0, true);
     return passed;
 }
 
@@ -2914,7 +3242,12 @@ bool testLayerZero()
     try
     {
         bool passed = testCPULinearProjection();
-        passed &= testPretrainedQKVProjection();
+        passed &= testRoPE();
+        passed &= testSoftmax();
+        passed &= testCausalMask(1);
+        passed &= testCausalMask(4);
+        passed &= testCausalMask(7);
+        passed &= testCompleteAttentionPipeline();
         return passed;
     }
     catch (const exception& error)
@@ -3099,7 +3432,7 @@ int main()
     cout << "GPU RMSNorm pipeline test: "
      << (test31 ? "PASSED" : "FAILED") << endl;
 
-    cout << "Layer zero projections: " << (test32 ? "PASSED" : "FAILED") << endl;
+    cout << "Layer zero attention: " << (test32 ? "PASSED" : "FAILED") << endl;
 
     if (test32 && test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&

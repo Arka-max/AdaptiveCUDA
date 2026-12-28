@@ -72,8 +72,32 @@ def compare(name, reference, tolerance=1e-4):
     return actual
 
 
+def forward(ids, weights, inspect=False):
+    x = weights["model.embed_tokens.weight"][ids]
+    layers = config["num_hidden_layers"]
+    for index in range(layers):
+        x = layer(x, weights, index)
+        if inspect and index in (0, layers // 2, layers - 1):
+            # Allow accumulated FP32 reduction error across the residual stack.
+            compare(f"hidden{index}", x, 1e-4 if index == 0 else 2e-3)
+    x = norm(x, weights["model.norm.weight"])
+    head = "model.embed_tokens.weight" if config["tie_word_embeddings"] else "lm_head.weight"
+    logits = F.linear(x[-1:], weights[head])
+    if inspect:
+        compare("final_norm", x, 5e-4)
+        actual = compare("logits", logits, 5e-4)
+        top = logits.topk(5).indices
+        print("Top IDs", top.tolist())
+        assert torch.equal(top, actual.topk(5).indices)
+    return logits[0]
+
+
 if __name__ == "__main__":
+    import sys
     weights = load_weights()
     ids = json.loads(Path("data/input_tokens.json").read_text())["token_ids"]
-    x = weights["model.embed_tokens.weight"][ids]
-    compare("layer", layer(x, weights, 0))
+    if "--layer" in sys.argv:
+        x = weights["model.embed_tokens.weight"][ids]
+        compare("layer", layer(x, weights, 0))
+    else:
+        forward(ids, weights, True)

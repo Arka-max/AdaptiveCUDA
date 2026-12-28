@@ -24,6 +24,7 @@
 #include <functional>
 #include "adaptivecuda/activation.h"
 #include "adaptivecuda/transformer_layer.h"
+#include "adaptivecuda/model.h"
 
 using namespace std;
 
@@ -3346,6 +3347,10 @@ bool testLayerZero()
 int main(int argc, char** argv)
 {
     writeReference = argc == 2 && string(argv[1]) == "--verify-layer";
+    if (argc == 2 && string(argv[1]) == "--verify-model")
+    {
+        return testModel(true) ? 0 : 1;
+    }
     cout << "AdaptiveCUDA Component Tests" << endl;
     cout << "----------------------------" << endl;
 
@@ -3422,6 +3427,7 @@ int main(int argc, char** argv)
 
     bool test31 = testGPURMSNorm();
     bool test32 = testLayerZero();
+    bool test33 = testModel(false);
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -3521,7 +3527,8 @@ int main(int argc, char** argv)
 
     cout << "Layer zero attention: " << (test32 ? "PASSED" : "FAILED") << endl;
 
-    if (test32 && test1 && test2 && test3 && test4 &&
+    cout << "Model forward: " << (test33 ? "PASSED" : "FAILED") << endl;
+    if (test33 && test32 && test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
     test9 && test10 && test11 && test12 &&
     test13 && test14 && test15 && test16 &&

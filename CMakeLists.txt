@@ -29,6 +29,7 @@ add_executable(AdaptiveCUDA
     src/kernels/activation.cu
     src/models/model_config.cpp
     src/models/transformer_layer.cpp
+    src/models/model.cpp
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

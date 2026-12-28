@@ -26,6 +26,9 @@ add_executable(AdaptiveCUDA
     src/kernels/rope.cu
     src/kernels/attention.cu
     src/kernels/softmax.cu
+    src/kernels/activation.cu
+    src/models/model_config.cpp
+    src/models/transformer_layer.cpp
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

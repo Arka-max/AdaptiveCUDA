@@ -22,6 +22,8 @@
 #include "adaptivecuda/attention.h"
 #include "adaptivecuda/softmax.h"
 #include <functional>
+#include "adaptivecuda/activation.h"
+#include "adaptivecuda/transformer_layer.h"
 
 using namespace std;
 
@@ -2653,7 +2655,7 @@ bool compareResults(const string& name, const vector<float>& expected,
 }
 
 // The callback contains only launches. Copies and comparisons happen outside timing.
-double benchmarkKernel(const function<void()>& launch)
+double benchmarkKernel(const function<void()>& launch, int runs = 1000)
 {
     cudaEvent_t start = nullptr;
     cudaEvent_t stop = nullptr;
@@ -2670,7 +2672,7 @@ double benchmarkKernel(const function<void()>& launch)
             }
             checkCuda(cudaDeviceSynchronize());
             checkCuda(cudaEventRecord(start));
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < runs; i++)
             {
                 launch();
             }
@@ -2678,7 +2680,7 @@ double benchmarkKernel(const function<void()>& launch)
             checkCuda(cudaEventSynchronize(stop));
             float milliseconds = 0;
             checkCuda(cudaEventElapsedTime(&milliseconds, start, stop));
-            times.push_back(milliseconds * 1000.0 / 1000);
+            times.push_back(milliseconds * 1000.0 / runs);
         }
     }
     catch (...)
@@ -3080,6 +3082,89 @@ bool benchmarkAttention(const string& name, const function<void(int)>& launch,
     return passed;
 }
 
+static bool writeReference = false;
+
+bool testDecoderLayer(const WeightLoader& loader, ModelWeights& weights, Tensor& embedded,
+    const vector<float>& cpuEmbedded, const vector<float>& cpuAttention)
+{
+    vector<float> values = {-1000, -2, 0, 1, 1000};
+    Tensor a({5}), b({5}), result({5});
+    a.copyFromHost(values);
+    b.copyFromHost({1, 2, 3, 4, 5});
+    tensorAdd(a, b, result);
+    bool passed = compareResults("Residual", {-999, 0, 3, 5, 1005}, result.copyToHost());
+    launchMultiplyKernel(a.getData(), b.getData(), result.getData(), 5);
+    passed &= compareResults("Multiply", {-1000, -4, 0, 4, 5000}, result.copyToHost());
+    launchSiLUKernel(a.getData(), result.getData(), 5);
+    passed &= compareResults("SiLU", cpuSiLU(values), result.copyToHost());
+
+    ModelConfig config;
+    int n = embedded.getShape()[0];
+    int hidden = config.hiddenDim;
+    int intermediate = config.intermediateDim;
+    LayerWeights layer = loadLayer(weights, loader, config, 0, true);
+    LayerBuffers buffers(config, n);
+    Tensor output({n, hidden});
+    decoderLayer(config, layer, buffers, embedded, output);
+
+    vector<float> residual(cpuEmbedded.size());
+    for (size_t i = 0; i < residual.size(); i++)
+    {
+        residual[i] = cpuEmbedded[i] + cpuAttention[i];
+    }
+    string prefix = "model.layers.0.";
+    auto norm = cpuRMSNorm(residual, loader.loadTensor(prefix + "post_attention_layernorm.weight"),
+        n, hidden, config.rmsNormEpsilon);
+    auto gate = cpuLinearProjection(norm, loader.loadTensor(prefix + "mlp.gate_proj.weight"),
+        n, hidden, intermediate);
+    auto up = cpuLinearProjection(norm, loader.loadTensor(prefix + "mlp.up_proj.weight"),
+        n, hidden, intermediate);
+    auto activated = cpuSiLU(gate);
+    vector<float> product(gate.size());
+    for (size_t i = 0; i < product.size(); i++)
+    {
+        product[i] = activated[i] * up[i];
+    }
+    auto down = cpuLinearProjection(product, loader.loadTensor(prefix + "mlp.down_proj.weight"),
+        n, intermediate, hidden);
+    vector<float> expected(residual.size());
+    for (size_t i = 0; i < expected.size(); i++)
+    {
+        expected[i] = residual[i] + down[i];
+    }
+    passed &= compareResults("residual", residual, buffers.residual.copyToHost());
+    passed &= compareResults("norm", norm, buffers.norm.copyToHost());
+    passed &= compareResults("gate", gate, buffers.gate.copyToHost());
+    passed &= compareResults("up", up, buffers.up.copyToHost());
+    passed &= compareResults("activated", activated, buffers.activated.copyToHost());
+    passed &= compareResults("product", product, buffers.product.copyToHost());
+    passed &= compareResults("down", down, buffers.down.copyToHost());
+    auto actual = output.copyToHost();
+    passed &= compareResults("Decoder layer", expected, actual);
+    if (writeReference)
+    {
+        ofstream file("build/layer.bin", ios::binary);
+        file.write(reinterpret_cast<const char*>(actual.data()), actual.size() * sizeof(float));
+        if (!file) throw runtime_error("Cannot export layer");
+    }
+
+    int count = n * intermediate;
+    cout << "SiLU 256 threads, elements " << count << endl;
+    benchmarkKernel([&]() {
+        launchSiLUKernel(buffers.gate.getData(), buffers.activated.getData(), count);
+    });
+    cout << "Multiply 256 threads, elements " << count << endl;
+    benchmarkKernel([&]() {
+        launchMultiplyKernel(buffers.activated.getData(), buffers.up.getData(),
+            buffers.product.getData(), count);
+    });
+    cout << "Decoder 8x8 linear, 256 threads, output elements " << n * hidden << endl;
+    benchmarkKernel([&]() {
+        decoderLayer(config, layer, buffers, embedded, output);
+    }, 20);
+    return passed;
+}
+
 bool testCompleteAttentionPipeline()
 {
     ifstream configFile("models/smollm2-135m/config.json");
@@ -3234,6 +3319,7 @@ bool testCompleteAttentionPipeline()
     };
     cout << "Pipeline: linear 16x16 shared=2048 B, RMSNorm and softmax shared=4 B/thread" << endl;
     passed &= benchmarkAttention("Pipeline", pipeline, projected, cpuProjected, false, 0, true);
+    passed &= testDecoderLayer(loader, weights, embedded, cpuEmbedded, cpuProjected);
     return passed;
 }
 
@@ -3257,8 +3343,9 @@ bool testLayerZero()
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    writeReference = argc == 2 && string(argv[1]) == "--verify-layer";
     cout << "AdaptiveCUDA Component Tests" << endl;
     cout << "----------------------------" << endl;
 

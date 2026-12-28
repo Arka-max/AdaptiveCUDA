@@ -30,6 +30,8 @@ add_executable(AdaptiveCUDA
     src/models/model_config.cpp
     src/models/transformer_layer.cpp
     src/models/model.cpp
+    src/kernels/sampling.cu
+    src/models/generation.cpp
 )
 
 target_include_directories(AdaptiveCUDA PRIVATE

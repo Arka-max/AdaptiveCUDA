@@ -92,11 +92,59 @@ def forward(ids, weights, inspect=False):
     return logits[0]
 
 
+def verify_generation(weights):
+    from generate import encode, request, start_engine, tokenizer
+    prompts = [("I love CUDA", False), ("What is artificial intelligence?", True),
+               ("The capital of France is", False), ("Once upon a time", False),
+               ("Reply with just the number 4.", True),
+               ("What is 2+2?", True)]
+    with start_engine() as engine:
+        info = json.loads(engine.stdout.readline())
+        print(info)
+        assert tokenizer.token_to_id("<|im_end|>") in info["eos"]
+        assert request(engine, [57] * info["limit"], 1)["reason"] == "context"
+        assert request(engine, [57], 0)["ids"] == []
+        for invalid in ([], [-1], [config["vocab_size"]], [57] * (info["limit"] + 1)):
+            try:
+                request(engine, invalid, 1)
+            except ValueError:
+                continue
+            raise AssertionError("Invalid prompt accepted")
+        for text, chat in prompts:
+            ids = encode(text, chat)
+            # A partially filled assistant turn exercises an actual model EOS.
+            if text == "What is 2+2?":
+                ids += encode("4.", False)
+            result = request(engine, ids, 12, True)
+            if text == "What is 2+2?":
+                assert result["reason"] == "eos" and result["ids"][-1] in info["eos"]
+            predicted = result["ids"]
+            assert predicted == request(engine, ids, 12)["ids"]
+            assert len(predicted) <= 12
+            for step, token in enumerate(predicted):
+                assert 0 <= token < config["vocab_size"]
+                scores = forward(ids, weights)
+                assert torch.isfinite(scores).all()
+                best = scores.argmax().item()
+                if token != best:
+                    margin = (scores[best] - scores[token]).item()
+                    raise AssertionError(f"{text} step {step}: GPU {token}, CPU {best}, margin {margin}")
+                ids.append(token)
+                if token in info["eos"]:
+                    assert step == len(predicted) - 1 and result["reason"] == "eos"
+            if predicted[-1] not in info["eos"]:
+                assert len(predicted) == 12 and result["reason"] == "max_tokens"
+            print(text, result["reason"], result["free_mib"], predicted,
+                  repr(tokenizer.decode(predicted, skip_special_tokens=True)), flush=True)
+
+
 if __name__ == "__main__":
     import sys
     weights = load_weights()
     ids = json.loads(Path("data/input_tokens.json").read_text())["token_ids"]
-    if "--layer" in sys.argv:
+    if "--generation" in sys.argv:
+        verify_generation(weights)
+    elif "--layer" in sys.argv:
         x = weights["model.embed_tokens.weight"][ids]
         compare("layer", layer(x, weights, 0))
     else:

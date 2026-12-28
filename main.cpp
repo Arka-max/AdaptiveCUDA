@@ -25,6 +25,7 @@
 #include "adaptivecuda/activation.h"
 #include "adaptivecuda/transformer_layer.h"
 #include "adaptivecuda/model.h"
+#include "adaptivecuda/generation.h"
 
 using namespace std;
 
@@ -3347,6 +3348,16 @@ bool testLayerZero()
 int main(int argc, char** argv)
 {
     writeReference = argc == 2 && string(argv[1]) == "--verify-layer";
+    string mode = argc > 1 ? argv[1] : "--test";
+    if (argc <= 2 && (mode == "--generate" || mode == "--benchmark"))
+    {
+        return runGeneration(mode == "--benchmark");
+    }
+    if (argc > 2 || (mode != "--test" && mode != "--verify-model" && !writeReference))
+    {
+        cerr << "Use --test, --verify-layer, --verify-model, --generate or --benchmark" << endl;
+        return 1;
+    }
     if (argc == 2 && string(argv[1]) == "--verify-model")
     {
         return testModel(true) ? 0 : 1;
@@ -3428,6 +3439,7 @@ int main(int argc, char** argv)
     bool test31 = testGPURMSNorm();
     bool test32 = testLayerZero();
     bool test33 = testModel(false);
+    bool test34 = testArgmax();
 
     cout << "\nTest Results" << endl;
     cout << "----------------------------" << endl;
@@ -3528,7 +3540,8 @@ int main(int argc, char** argv)
     cout << "Layer zero attention: " << (test32 ? "PASSED" : "FAILED") << endl;
 
     cout << "Model forward: " << (test33 ? "PASSED" : "FAILED") << endl;
-    if (test33 && test32 && test1 && test2 && test3 && test4 &&
+    cout << "Greedy argmax: " << (test34 ? "PASSED" : "FAILED") << endl;
+    if (test34 && test33 && test32 && test1 && test2 && test3 && test4 &&
     test5 && test6 && test7 && test8 &&
     test9 && test10 && test11 && test12 &&
     test13 && test14 && test15 && test16 &&

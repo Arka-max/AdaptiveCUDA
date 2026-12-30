@@ -111,14 +111,14 @@ void decoderLayer(const ModelConfig& config, const LayerWeights& w,
         throw invalid_argument("Invalid decoder input or output");
     }
 
-    launchRMSNormKernel(input.getData(), w.inputNorm.getData(), b.norm.getData(),
+    config.kernels.norm(input.getData(), w.inputNorm.getData(), b.norm.getData(),
         n, hidden, config.rmsNormEpsilon);
-    launchTiledLinearKernel(b.norm.getData(), w.q.getData(), b.q.getData(),
-        n, hidden, hidden, 8);
-    launchTiledLinearKernel(b.norm.getData(), w.k.getData(), b.k.getData(),
-        n, hidden, kvHeads * dim, 8);
-    launchTiledLinearKernel(b.norm.getData(), w.v.getData(), b.v.getData(),
-        n, hidden, kvHeads * dim, 8);
+    config.kernels.project(b.norm.getData(), w.q.getData(), b.q.getData(),
+        n, hidden, hidden);
+    config.kernels.project(b.norm.getData(), w.k.getData(), b.k.getData(),
+        n, hidden, kvHeads * dim);
+    config.kernels.project(b.norm.getData(), w.v.getData(), b.v.getData(),
+        n, hidden, kvHeads * dim);
 
     // Each RoPE thread reads both members of its pair before writing either one.
     launchRoPEKernel(b.q.getData(), b.q.getData(), n, heads, dim, config.ropeTheta, past, 256);
@@ -129,24 +129,23 @@ void decoderLayer(const ModelConfig& config, const LayerWeights& w,
     float* values = cache ? cache->value(layerIndex) : b.v.getData();
     launchAttentionScoresKernel(b.q.getData(), keys, b.scores.getData(),
         n, heads, kvHeads, dim, 256, past);
-    launchSoftmaxKernel(b.scores.getData(), b.probabilities.getData(), heads * n, past + n, 256);
+    config.kernels.softmax(b.scores.getData(), b.probabilities.getData(), heads * n, past + n);
     launchAttentionOutputKernel(b.probabilities.getData(), values, b.context.getData(),
         n, heads, kvHeads, dim, 256, past);
-    launchTiledLinearKernel(b.context.getData(), w.o.getData(), b.attention.getData(),
-        n, hidden, hidden, 8);
-    tensorAdd(input, b.attention, b.residual);
+    config.kernels.project(b.context.getData(), w.o.getData(), b.attention.getData(),
+        n, hidden, hidden);
+    tensorAddAsync(input, b.attention, b.residual);
 
     // The original normalized input is no longer needed. Preserve residual for the skip.
-    launchRMSNormKernel(b.residual.getData(), w.postNorm.getData(), b.norm.getData(),
+    config.kernels.norm(b.residual.getData(), w.postNorm.getData(), b.norm.getData(),
         n, hidden, config.rmsNormEpsilon);
-    launchTiledLinearKernel(b.norm.getData(), w.gate.getData(), b.gate.getData(),
-        n, hidden, intermediate, 8);
-    launchTiledLinearKernel(b.norm.getData(), w.up.getData(), b.up.getData(),
-        n, hidden, intermediate, 8);
-    launchSiLUKernel(b.gate.getData(), b.activated.getData(), n * intermediate);
-    launchMultiplyKernel(b.activated.getData(), b.up.getData(), b.product.getData(),
-        n * intermediate);
-    launchTiledLinearKernel(b.product.getData(), w.down.getData(), b.down.getData(),
-        n, intermediate, hidden, 8);
-    tensorAdd(b.residual, b.down, output);
+    config.kernels.project(b.norm.getData(), w.gate.getData(), b.gate.getData(),
+        n, hidden, intermediate);
+    config.kernels.project(b.norm.getData(), w.up.getData(), b.up.getData(),
+        n, hidden, intermediate);
+    config.kernels.swiglu(b.gate.getData(), b.up.getData(), b.activated.getData(),
+        b.product.getData(), n * intermediate);
+    config.kernels.project(b.product.getData(), w.down.getData(), b.down.getData(),
+        n, intermediate, hidden);
+    tensorAddAsync(b.residual, b.down, output);
 }

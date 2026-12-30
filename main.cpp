@@ -3349,6 +3349,7 @@ int main(int argc, char** argv)
 {
     writeReference = argc == 2 && string(argv[1]) == "--verify-layer";
     string mode = argc > 1 ? argv[1] : "--test";
+    if (mode == "--kernel-benchmark") return benchmarkKernels() ? 0 : 1;
     if (mode == "--generate" || mode == "--benchmark")
     {
         return runGeneration(mode == "--benchmark", argc, argv);

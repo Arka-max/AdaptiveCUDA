@@ -14,7 +14,7 @@ __global__ void addKernel(const float* A,const float* B,float* C,size_t n)
     }
 }
 
-void tensorAdd(Tensor& A, Tensor& B, Tensor& C)
+void tensorAddAsync(Tensor& A, Tensor& B, Tensor& C)
 {
     if (A.getShape() != B.getShape() || A.getShape() != C.getShape())
     {
@@ -36,7 +36,12 @@ void tensorAdd(Tensor& A, Tensor& B, Tensor& C)
         throw runtime_error(cudaGetErrorString(status));
     }
 
-    status = cudaDeviceSynchronize();
+}
+
+void tensorAdd(Tensor& A, Tensor& B, Tensor& C)
+{
+    tensorAddAsync(A, B, C);
+    cudaError_t status = cudaDeviceSynchronize();
 
     if (status != cudaSuccess)
     {

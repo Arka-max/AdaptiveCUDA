@@ -22,9 +22,9 @@ def encode(text, chat):
     return list(tokenizer.encode(text, add_special_tokens=False).ids)
 
 
-def start_engine(cache="off", capacity=256):
+def start_engine(cache="off", capacity=256, kernels="baseline"):
     return subprocess.Popen(["build/Release/AdaptiveCUDA.exe", "--generate",
-                             "--cache", cache, "--capacity", str(capacity)],
+                             "--cache", cache, "--capacity", str(capacity), "--kernels", kernels],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, encoding="utf8")
 
@@ -48,8 +48,9 @@ def main():
     parser.add_argument("prompt", nargs="?")
     parser.add_argument("--cache", choices=["on", "off"], default="off")
     parser.add_argument("--capacity", type=int, default=256)
+    parser.add_argument("--kernels", choices=["baseline", "optimized"], default="baseline")
     args = parser.parse_args()
-    with start_engine(args.cache, args.capacity) as engine:
+    with start_engine(args.cache, args.capacity, args.kernels) as engine:
         info = json.loads(engine.stdout.readline())
         print("Chat" if args.chat else "Raw completion", "context limit", info["limit"])
         while True:

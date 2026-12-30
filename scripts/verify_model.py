@@ -92,13 +92,13 @@ def forward(ids, weights, inspect=False):
     return logits[0]
 
 
-def verify_generation(weights):
+def verify_generation(weights, cache, kernels):
     from generate import encode, request, start_engine, tokenizer
     prompts = [("I love CUDA", False), ("What is artificial intelligence?", True),
                ("The capital of France is", False), ("Once upon a time", False),
                ("Reply with just the number 4.", True),
                ("What is 2+2?", True)]
-    with start_engine() as engine:
+    with start_engine(cache, 256, kernels) as engine:
         info = json.loads(engine.stdout.readline())
         print(info)
         assert tokenizer.token_to_id("<|im_end|>") in info["eos"]
@@ -143,7 +143,8 @@ if __name__ == "__main__":
     weights = load_weights()
     ids = json.loads(Path("data/input_tokens.json").read_text())["token_ids"]
     if "--generation" in sys.argv:
-        verify_generation(weights)
+        verify_generation(weights, "on" if "--cache" in sys.argv else "off",
+                          "optimized" if "--optimized" in sys.argv else "baseline")
     elif "--layer" in sys.argv:
         x = weights["model.embed_tokens.weight"][ids]
         compare("layer", layer(x, weights, 0))

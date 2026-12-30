@@ -183,6 +183,7 @@ static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
         if (id < 0 || id >= vocab) throw invalid_argument("Invalid prompt ID");
     }
 
+    model.peakUsedMiB = 0;
     auto begin = Clock::now();
     auto previous = begin;
     vector<int> ids = prompt;
@@ -250,6 +251,7 @@ static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
         report["median_ms"] = (latency[(n - 1) / 2] + latency[n / 2]) / 2;
         report["p95_ms"] = latency[size_t(ceil(0.95 * n)) - 1];
     }
+    report["peak_used_mib"] = model.peakUsedMiB;
     report["cache_length"] = cache ? cache->size() : 0;
     report["occupied_bytes"] = cache ? cache->memoryBytes() / cache->limit() * cache->size() : 0;
     return report;
@@ -259,6 +261,7 @@ int runGeneration(bool benchmark, int argc, char** argv)
 {
     try
     {
+        bool optimized = false;
         bool cached = false;
         int capacity = 256;
         for (int i = 2; i < argc; i += 2)
@@ -266,12 +269,17 @@ int runGeneration(bool benchmark, int argc, char** argv)
             if (i + 1 == argc) throw invalid_argument("Missing option value");
             string option = argv[i], value = argv[i + 1];
             if (option == "--cache" && (value == "on" || value == "off")) cached = value == "on";
+            else if (option == "--kernels" && (value == "baseline" || value == "optimized"))
+            {
+                optimized = value == "optimized";
+            }
             else if (option == "--capacity") capacity = stoi(value);
             else throw invalid_argument("Invalid generation option: " + option);
         }
         auto begin = Clock::now();
         double before = freeMemoryMiB();
         Model model;
+        if (optimized) model.config.kernels = optimizedKernels();
         double load = elapsed(begin);
         auto allocation = Clock::now();
         unique_ptr<KVCache> cache;

@@ -29,6 +29,14 @@ double freeMemoryMiB()
     return available / 1048576.0;
 }
 
+Workspace::Workspace(const ModelConfig& config, int n, int past)
+    : layer(config, n, past), first({n, config.hiddenDim}), second({n, config.hiddenDim})
+{
+    int* raw = nullptr;
+    checkModelCuda(cudaMalloc(&raw, n * sizeof(int)));
+    ids.reset(raw);
+}
+
 Model::Model()
 {
     WeightLoader loader("models/smollm2-135m/model.safetensors");
@@ -76,13 +84,27 @@ void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect, KVCach
     }
 
     if (cache) cache->check(config, n);
-    LayerBuffers buffers(config, n, cache ? cache->size() : 0);
-    Tensor first({n, hidden}), second({n, hidden});
-    Tensor* input = &first;
-    Tensor* output = &second;
-    int* raw = nullptr;
-    checkModelCuda(cudaMalloc(&raw, n * sizeof(int)));
-    unique_ptr<int, decltype(&cudaFree)> deviceIds(raw, cudaFree);
+    unique_ptr<Workspace> temporary;
+    if (cache && n == 1)
+    {
+        // Allocate once for the longest decode row. Each step uses only its valid prefix.
+        if (!decode || decode->layer.scores.getShape()[2] < cache->limit())
+        {
+            decode = make_unique<Workspace>(config, 1, cache->limit() - 1);
+        }
+    }
+    else
+    {
+        temporary = make_unique<Workspace>(config, n, cache ? cache->size() : 0);
+    }
+    Workspace& work = temporary ? *temporary : *decode;
+    LayerBuffers& buffers = work.layer;
+    Tensor* input = &work.first;
+    Tensor* output = &work.second;
+    int* raw = work.ids.get();
+    size_t available, total;
+    checkModelCuda(cudaMemGetInfo(&available, &total));
+    peakUsedMiB = max(peakUsedMiB, (total - available) / 1048576.0);
     checkModelCuda(cudaMemcpy(raw, ids.data(), n * sizeof(int), cudaMemcpyHostToDevice));
     Tensor& embedding = weights.get("model.embed_tokens.weight");
     launchEmbeddingKernel(raw, embedding.getData(), input->getData(), n, hidden);
@@ -97,15 +119,15 @@ void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect, KVCach
         }
     }
 
-    launchRMSNormKernel(input->getData(), weights.get("model.norm.weight").getData(),
+    config.kernels.norm(input->getData(), weights.get("model.norm.weight").getData(),
         output->getData(), n, hidden, config.rmsNormEpsilon);
     if (inspect) snapshot("final_norm", *output);
 
     // Only the final position predicts the next token. Tied weights share storage.
     Tensor& head = config.tieWordEmbeddings ? embedding : weights.get("lm_head.weight");
     const float* last = output->getData() + (n - 1) * hidden;
-    launchTiledLinearKernel(last, head.getData(), logits.getData(), 1, hidden,
-        config.vocabSize, 8);
+    config.kernels.project(last, head.getData(), logits.getData(), 1, hidden,
+        config.vocabSize);
     if (inspect) snapshot("logits", logits);
     // Commit the new positions once, after all layers have written their rows.
     if (cache)

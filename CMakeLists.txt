@@ -24,6 +24,8 @@ add_executable(AdaptiveCUDA
     src/kernels/embedding.cu
     src/kernels/rmsnorm.cu
     src/kernels/linear.cu
+    src/kernels/optimized.cu
+    src/models/kernel_benchmark.cpp
     src/kernels/rope.cu
     src/kernels/attention.cu
     src/kernels/softmax.cu
@@ -40,4 +42,4 @@ target_include_directories(AdaptiveCUDA PRIVATE
     ${PROJECT_SOURCE_DIR}/third_party
 )
 
-target_link_libraries(AdaptiveCUDA PRIVATE CUDA::cudart)
+target_link_libraries(AdaptiveCUDA PRIVATE CUDA::cudart CUDA::cublas)

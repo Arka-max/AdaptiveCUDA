@@ -37,9 +37,20 @@ Workspace::Workspace(const ModelConfig& config, int n, int past)
     ids.reset(raw);
 }
 
-Model::Model()
+Model::Model(const string& selected) : config(selected)
 {
-    WeightLoader loader("models/smollm2-135m/model.safetensors");
+    WeightLoader loader(config.directory + "/model.safetensors");
+    size_t hidden = config.hiddenDim;
+    size_t kv = config.numKVHeads * config.headDim;
+    size_t layer = 2 * hidden + 2 * hidden * (hidden + kv) + 3 * hidden * config.intermediateDim;
+    if (config.qkvBias) layer += hidden + 2 * kv;
+    size_t parameters = layer * config.numLayers + hidden +
+        hidden * config.vocabSize * (config.tieWordEmbeddings ? 1 : 2);
+    if (parameters * sizeof(float) / 1048576.0 > freeMemoryMiB())
+        throw runtime_error("Insufficient GPU memory for model weights");
+    string expected = config.dtype == "bfloat16" ? "BF16" : "F32";
+    if (loader.getTensorMetadata("model.embed_tokens.weight").dtype != expected)
+        throw runtime_error("Embedding dtype differs from model configuration");
     vector<int> shape = {config.vocabSize, config.hiddenDim};
     checkedWeight(weights, loader, "model.embed_tokens.weight", shape);
     for (int i = 0; i < config.numLayers; i++)

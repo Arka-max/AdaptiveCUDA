@@ -1,0 +1,17 @@
+{
+    "smollm2": {
+        "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "directory": "models/smollm2-135m",
+        "architecture": "LlamaForCausalLM"
+    },
+    "qwen": {
+        "repo": "Qwen/Qwen2.5-0.5B-Instruct",
+        "directory": "models/qwen2.5-0.5b",
+        "architecture": "Qwen2ForCausalLM"
+    },
+    "llama": {
+        "repo": "meta-llama/Llama-3.2-1B-Instruct",
+        "directory": "models/llama3.2-1b",
+        "architecture": "LlamaForCausalLM"
+    }
+}

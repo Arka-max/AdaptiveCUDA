@@ -18,7 +18,7 @@ struct Model
 
     std::unique_ptr<Workspace> decode;
     double peakUsedMiB = 0;
-    Model();
+    explicit Model(const std::string& selected = "smollm2");
     void forward(const std::vector<int>& ids, Tensor& logits, bool inspect = false,
         KVCache* cache = nullptr);
 };

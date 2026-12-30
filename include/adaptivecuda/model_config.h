@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 #include "adaptivecuda/kernel_config.h"
 
 struct ModelConfig
@@ -9,6 +10,8 @@ struct ModelConfig
     float rmsNormEpsilon, ropeTheta;
     bool tieWordEmbeddings;
 
-    ModelConfig();
+    std::string name, directory, modelType, dtype;
+    bool qkvBias;
+    explicit ModelConfig(const std::string& selected = "smollm2");
     int checkedLength(int numTokens) const;
 };

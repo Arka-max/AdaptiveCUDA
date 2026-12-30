@@ -73,12 +73,12 @@ bool testArgmax()
     return true;
 }
 
-static vector<int> stopTokens(int vocabSize)
+static vector<int> stopTokens(const string& directory, int vocabSize)
 {
     vector<int> ids;
     for (string name : {"config", "generation_config"})
     {
-        ifstream file("models/smollm2-135m/" + name + ".json");
+        ifstream file(directory + "/" + name + ".json");
         json config;
         file >> config;
         // The checkpoint may declare one EOS ID or an array.
@@ -261,6 +261,7 @@ int runGeneration(bool benchmark, int argc, char** argv)
 {
     try
     {
+        string selected = "smollm2";
         bool optimized = false;
         bool cached = false;
         int capacity = 256;
@@ -273,12 +274,13 @@ int runGeneration(bool benchmark, int argc, char** argv)
             {
                 optimized = value == "optimized";
             }
+            else if (option == "--model") selected = value;
             else if (option == "--capacity") capacity = stoi(value);
             else throw invalid_argument("Invalid generation option: " + option);
         }
         auto begin = Clock::now();
         double before = freeMemoryMiB();
-        Model model;
+        Model model(selected);
         if (optimized) model.config.kernels = optimizedKernels();
         double load = elapsed(begin);
         auto allocation = Clock::now();
@@ -287,10 +289,10 @@ int runGeneration(bool benchmark, int argc, char** argv)
         double allocationMs = elapsed(allocation);
         Sampler sampler;
         sampler.initialize();
-        auto eos = stopTokens(model.config.vocabSize);
+        auto eos = stopTokens(model.config.directory, model.config.vocabSize);
         int limit = min(2048, model.config.maxPositionEmbeddings);
         if (cache) limit = cache->limit();
-        cout << json{{"model", "smollm2"}, {"layers", model.config.numLayers},
+        cout << json{{"model", selected}, {"layers", model.config.numLayers},
             {"kv_heads", model.config.numKVHeads}, {"head_dim", model.config.headDim},
             {"cache_bytes", cache ? cache->memoryBytes() : 0}, {"allocation_ms", allocationMs},
             {"load_ms", load}, {"limit", limit}, {"eos", eos},
@@ -315,6 +317,16 @@ int runGeneration(bool benchmark, int argc, char** argv)
             try
             {
                 json request = json::parse(line);
+                if (request.value("unload", false))
+                {
+                    checkGeneration(cudaDeviceSynchronize());
+                    cache.reset();
+                    model.decode.reset();
+                    model.layers.clear();
+                    model.weights.clear();
+                    cout << json{{"free_unloaded_mib", freeMemoryMiB()}} << endl;
+                    break;
+                }
                 vector<int> ids;
                 if (!request.at("ids").is_array()) throw invalid_argument("Expected ID array");
                 for (const auto& id : request.at("ids"))
@@ -324,6 +336,13 @@ int runGeneration(bool benchmark, int argc, char** argv)
                         throw invalid_argument("Invalid token ID");
                     }
                     ids.push_back(id.get<int>());
+                }
+                if (request.value("snapshot", false))
+                {
+                    Tensor logits({1, model.config.vocabSize});
+                    model.forward(ids, logits, true);
+                    cout << json{{"snapshot", true}} << endl;
+                    continue;
                 }
                 const auto& budget = request.at("max_new_tokens");
                 if (!budget.is_number_integer() || budget < 0 || budget > 2147483647)

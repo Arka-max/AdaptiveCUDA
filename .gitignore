@@ -27,6 +27,7 @@ cmake_install.cmake
 # Downloaded model weights
 /models/*
 !/models/.gitkeep
+!/models/registry.json
 *.safetensors
 *.gguf
 *.bin

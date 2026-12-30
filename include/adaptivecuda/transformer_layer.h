@@ -8,6 +8,7 @@
 struct LayerWeights
 {
     Tensor &inputNorm, &q, &k, &v, &o, &postNorm, &gate, &up, &down;
+    Tensor *qBias = nullptr, *kBias = nullptr, *vBias = nullptr;
 };
 
 struct LayerBuffers

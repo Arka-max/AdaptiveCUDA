@@ -48,3 +48,18 @@ void tensorAdd(Tensor& A, Tensor& B, Tensor& C)
         throw runtime_error(cudaGetErrorString(status));
     }
 }
+
+__global__ void biasKernel(float* output, const float* bias, int count, int cols)
+{
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) output[index] += bias[index % cols];
+}
+
+void launchBias(float* output, const float* bias, int rows, int cols)
+{
+    if (rows <= 0 || cols <= 0) throw invalid_argument("Invalid bias dimensions");
+    int count = rows * cols;
+    biasKernel<<<(count + 255) / 256, 256>>>(output, bias, count, cols);
+    cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) throw runtime_error(cudaGetErrorString(status));
+}

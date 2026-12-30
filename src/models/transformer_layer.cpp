@@ -55,6 +55,8 @@ LayerWeights loadLayer(ModelWeights& weights, const WeightLoader& loader,
     for (string name : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
         "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"})
     {
+        if (config.qkvBias && (name == "self_attn.q_proj" || name == "self_attn.k_proj"
+            || name == "self_attn.v_proj")) continue;
         if (loader.hasTensor(prefix + name + ".bias"))
         {
             throw runtime_error("Unexpected projection bias: " + name);
@@ -71,6 +73,12 @@ LayerWeights loadLayer(ModelWeights& weights, const WeightLoader& loader,
         checkedWeight(weights, loader, prefix + "mlp.up_proj.weight", {intermediate, hidden}),
         checkedWeight(weights, loader, prefix + "mlp.down_proj.weight", {hidden, intermediate})
     };
+    if (config.qkvBias)
+    {
+        layer.qBias = &checkedWeight(weights, loader, prefix + "self_attn.q_proj.bias", {hidden});
+        layer.kBias = &checkedWeight(weights, loader, prefix + "self_attn.k_proj.bias", {kv});
+        layer.vBias = &checkedWeight(weights, loader, prefix + "self_attn.v_proj.bias", {kv});
+    }
     if (inspect)
     {
         for (string name : {"post_attention_layernorm", "mlp.gate_proj",
@@ -120,6 +128,12 @@ void decoderLayer(const ModelConfig& config, const LayerWeights& w,
     config.kernels.project(b.norm.getData(), w.v.getData(), b.v.getData(),
         n, hidden, kvHeads * dim);
 
+    if (config.qkvBias)
+    {
+        launchBias(b.q.getData(), w.qBias->getData(), n, hidden);
+        launchBias(b.k.getData(), w.kBias->getData(), n, kvHeads * dim);
+        launchBias(b.v.getData(), w.vBias->getData(), n, kvHeads * dim);
+    }
     // Each RoPE thread reads both members of its pair before writing either one.
     launchRoPEKernel(b.q.getData(), b.q.getData(), n, heads, dim, config.ropeTheta, past, 256);
     launchRoPEKernel(b.k.getData(), b.k.getData(), n, kvHeads, dim, config.ropeTheta, past, 256);

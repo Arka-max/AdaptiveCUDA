@@ -5,7 +5,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-root = Path("models/smollm2-135m")
+import sys
+model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "smollm2"
+root = Path(json.loads(Path("models/registry.json").read_text())[model]["directory"])
 config = json.loads((root / "config.json").read_text())
 heads = config["num_attention_heads"]
 kv_heads = config["num_key_value_heads"]
@@ -47,7 +49,8 @@ def layer(x, weights, index):
     y = norm(x, weights[prefix + "input_layernorm.weight"])
     attention = prefix + "self_attn."
     q, k, v = [
-        F.linear(y, weights[attention + name + "_proj.weight"])
+        F.linear(y, weights[attention + name + "_proj.weight"],
+                 weights.get(attention + name + "_proj.bias"))
         .reshape(len(x), count, dim).transpose(0, 1)
         for name, count in [("q", heads), ("k", kv_heads), ("v", kv_heads)]
     ]
@@ -93,15 +96,19 @@ def forward(ids, weights, inspect=False):
 
 
 def verify_generation(weights, cache, kernels):
-    from generate import encode, request, start_engine, tokenizer
+    import generate
+    from generate import encode, request, start_engine
+    generate.select_model(model)
+    tokenizer = generate.tokenizer
     prompts = [("I love CUDA", False), ("What is artificial intelligence?", True),
                ("The capital of France is", False), ("Once upon a time", False),
                ("Reply with just the number 4.", True),
                ("What is 2+2?", True)]
-    with start_engine(cache, 256, kernels) as engine:
+    with start_engine(cache, 256, kernels, model) as engine:
         info = json.loads(engine.stdout.readline())
         print(info)
-        assert tokenizer.token_to_id("<|im_end|>") in info["eos"]
+        if model in ("smollm2", "qwen"):
+            assert tokenizer.token_to_id("<|im_end|>") in info["eos"]
         assert request(engine, [57] * info["limit"], 1)["reason"] == "context"
         assert request(engine, [57], 0)["ids"] == []
         for invalid in ([], [-1], [config["vocab_size"]], [57] * (info["limit"] + 1)):
@@ -113,7 +120,7 @@ def verify_generation(weights, cache, kernels):
         for text, chat in prompts:
             ids = encode(text, chat)
             # A partially filled assistant turn exercises an actual model EOS.
-            if text == "What is 2+2?":
+            if model == "smollm2" and text == "What is 2+2?":
                 ids += encode("4.", False)
             result = request(engine, ids, 12, True)
             if text == "What is 2+2?":
@@ -139,7 +146,6 @@ def verify_generation(weights, cache, kernels):
 
 
 if __name__ == "__main__":
-    import sys
     weights = load_weights()
     ids = json.loads(Path("data/input_tokens.json").read_text())["token_ids"]
     if "--generation" in sys.argv:
@@ -149,4 +155,12 @@ if __name__ == "__main__":
         x = weights["model.embed_tokens.weight"][ids]
         compare("layer", layer(x, weights, 0))
     else:
+        if model != "smollm2":
+            import generate
+            generate.select_model(model)
+            ids = generate.encode("I love CUDA", False)
+            with generate.start_engine(model=model) as engine:
+                info = json.loads(engine.stdout.readline())
+                print(json.dumps({"ids": ids, "snapshot": True}), file=engine.stdin, flush=True)
+                assert json.loads(engine.stdout.readline())["snapshot"]
         forward(ids, weights, True)

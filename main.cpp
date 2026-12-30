@@ -26,6 +26,7 @@
 #include "adaptivecuda/transformer_layer.h"
 #include "adaptivecuda/model.h"
 #include "adaptivecuda/generation.h"
+#include "adaptivecuda/model_registry.h"
 
 using namespace std;
 
@@ -3349,6 +3350,11 @@ int main(int argc, char** argv)
 {
     writeReference = argc == 2 && string(argv[1]) == "--verify-layer";
     string mode = argc > 1 ? argv[1] : "--test";
+    if (mode == "--list-models")
+    {
+        listModels();
+        return 0;
+    }
     if (mode == "--kernel-benchmark") return benchmarkKernels() ? 0 : 1;
     if (mode == "--generate" || mode == "--benchmark")
     {

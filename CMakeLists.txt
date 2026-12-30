@@ -16,6 +16,7 @@ add_executable(AdaptiveCUDA
     main.cpp
     src/kernels/hello.cu
     src/memory/tensor.cpp
+    src/memory/kv_cache.cpp
     src/kernels/tensor_ops.cu
     src/models/weight_loader.cpp
     src/models/model_weights.cpp

@@ -1,4 +1,5 @@
 #pragma once
 
 bool testArgmax();
-int runGeneration(bool benchmark);
+bool testCache();
+int runGeneration(bool benchmark, int argc, char** argv);

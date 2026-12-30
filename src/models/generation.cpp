@@ -98,11 +98,82 @@ static vector<int> stopTokens(int vocabSize)
     return ids;
 }
 
+static void comparePrefix(Model& model, const vector<int>& ids, Tensor& cached, int step)
+{
+    Tensor reference({1, model.config.vocabSize});
+    model.forward(ids, reference);
+    auto a = reference.copyToHost();
+    auto b = cached.copyToHost();
+    double maximum = 0, total = 0;
+    int mismatches = 0;
+    for (size_t i = 0; i < a.size(); i++)
+    {
+        double error = abs(double(a[i]) - b[i]);
+        if (!isfinite(error) || error > 0.0005 + 0.0005 * abs(a[i])) mismatches++;
+        maximum = max(maximum, error);
+        total += error;
+    }
+    int expected = cpuArgmax(a);
+    int actual = cpuArgmax(b);
+    cerr << "Prefix " << ids.size() << " step " << step << " max " << maximum
+         << " mean " << total / a.size() << " mismatches " << mismatches << endl;
+    if (mismatches || expected != actual)
+    {
+        cerr << "Top IDs " << expected << " vs " << actual << " reference logits "
+             << a[expected] << "," << a[actual] << " cached " << b[expected]
+             << "," << b[actual] << endl;
+        throw runtime_error("Cached prefix mismatch");
+    }
+}
+
+bool testCache()
+{
+    Model model;
+    const auto& c = model.config;
+    KVCache cache(c, 32);
+    size_t width = size_t(c.numKVHeads) * c.headDim;
+    if (cache.size() || cache.memoryBytes() != 2 * 32 * width * c.numLayers * sizeof(float)
+        || cache.offset(1, 2) != 34 * width) return false;
+    try { cache.offset(c.numLayers, 0); return false; }
+    catch (const out_of_range&) {}
+    try { cache.check(c, 33); return false; }
+    catch (const invalid_argument&) {}
+
+    Tensor logits({1, c.vocabSize});
+    for (int length : {1, 4, 16, 4})
+    {
+        cache.reset();
+        vector<int> ids(length);
+        for (int i = 0; i < length; i++) ids[i] = 50 + i;
+        model.forward(ids, logits, false, &cache);
+        vector<float> before(width), after(width);
+        checkGeneration(cudaMemcpy(before.data(), cache.key(1), width * sizeof(float),
+            cudaMemcpyDeviceToHost));
+        for (int step = 0; step < 4; step++)
+        {
+            if (cache.size() != int(ids.size())) return false;
+            comparePrefix(model, ids, logits, step);
+            ids.push_back(cpuArgmax(logits.copyToHost()));
+            model.forward({ids.back()}, logits, false, &cache);
+        }
+        checkGeneration(cudaMemcpy(after.data(), cache.key(1), width * sizeof(float),
+            cudaMemcpyDeviceToHost));
+        if (before != after) return false;
+    }
+    cache.clear();
+    return cache.size() == 0 && cache.memoryBytes() == 0;
+}
+
 static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
-    int maxNewTokens, const vector<int>& eos, bool verify = false)
+    int maxNewTokens, const vector<int>& eos, KVCache* cache, bool verify = false, bool fixed = false)
 {
     int limit = min(2048, model.config.maxPositionEmbeddings);
     int vocab = model.config.vocabSize;
+    if (cache)
+    {
+        cache->reset();
+        limit = min(limit, cache->limit());
+    }
     if (prompt.empty() || prompt.size() > size_t(limit) || maxNewTokens < 0)
     {
         throw invalid_argument("Empty prompt, invalid token budget or context too long");
@@ -128,9 +199,16 @@ static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
             reason = "context";
             break;
         }
-        // Uncached baseline: recompute every position, keeping weights resident.
         checkGeneration(cudaEventRecord(sampler.start));
-        model.forward(ids, logits);
+        if (cache && step > 0)
+        {
+            model.forward({ids.back()}, logits, false, cache);
+        }
+        else
+        {
+            model.forward(ids, logits, false, cache);
+        }
+        if (verify && cache) comparePrefix(model, ids, logits, step);
         if (step == 0)
         {
             checkGeneration(cudaDeviceSynchronize());
@@ -150,7 +228,7 @@ static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
         {
             throw runtime_error("CPU/GPU argmax mismatch");
         }
-        if (find(eos.begin(), eos.end(), id) != eos.end())
+        if (!fixed && find(eos.begin(), eos.end(), id) != eos.end())
         {
             reason = "eos";
             break;
@@ -172,22 +250,42 @@ static json generate(Model& model, Sampler& sampler, const vector<int>& prompt,
         report["median_ms"] = (latency[(n - 1) / 2] + latency[n / 2]) / 2;
         report["p95_ms"] = latency[size_t(ceil(0.95 * n)) - 1];
     }
+    report["cache_length"] = cache ? cache->size() : 0;
+    report["occupied_bytes"] = cache ? cache->memoryBytes() / cache->limit() * cache->size() : 0;
     return report;
 }
 
-int runGeneration(bool benchmark)
+int runGeneration(bool benchmark, int argc, char** argv)
 {
     try
     {
+        bool cached = false;
+        int capacity = 256;
+        for (int i = 2; i < argc; i += 2)
+        {
+            if (i + 1 == argc) throw invalid_argument("Missing option value");
+            string option = argv[i], value = argv[i + 1];
+            if (option == "--cache" && (value == "on" || value == "off")) cached = value == "on";
+            else if (option == "--capacity") capacity = stoi(value);
+            else throw invalid_argument("Invalid generation option: " + option);
+        }
         auto begin = Clock::now();
         double before = freeMemoryMiB();
         Model model;
         double load = elapsed(begin);
+        auto allocation = Clock::now();
+        unique_ptr<KVCache> cache;
+        if (cached) cache = make_unique<KVCache>(model.config, capacity);
+        double allocationMs = elapsed(allocation);
         Sampler sampler;
         sampler.initialize();
         auto eos = stopTokens(model.config.vocabSize);
         int limit = min(2048, model.config.maxPositionEmbeddings);
-        cout << json{{"load_ms", load}, {"limit", limit}, {"eos", eos},
+        if (cache) limit = cache->limit();
+        cout << json{{"model", "smollm2"}, {"layers", model.config.numLayers},
+            {"kv_heads", model.config.numKVHeads}, {"head_dim", model.config.headDim},
+            {"cache_bytes", cache ? cache->memoryBytes() : 0}, {"allocation_ms", allocationMs},
+            {"load_ms", load}, {"limit", limit}, {"eos", eos},
             {"free_before_mib", before}, {"free_loaded_mib", freeMemoryMiB()},
             {"weights_mib", model.weights.getTotalBytes() / 1048576.0}} << endl;
         if (benchmark)
@@ -195,7 +293,7 @@ int runGeneration(bool benchmark)
             TokenLoader tokens("data/input_tokens.json", model.config.vocabSize);
             for (int trial = 0; trial < 4; trial++)
             {
-                auto result = generate(model, sampler, tokens.getTokenIds(), 10, eos);
+                auto result = generate(model, sampler, tokens.getTokenIds(), 10, eos, cache.get());
                 result["trial"] = trial;
                 cout << result << endl;
             }
@@ -225,7 +323,7 @@ int runGeneration(bool benchmark)
                     throw invalid_argument("Invalid token budget");
                 }
                 cout << generate(model, sampler, ids, budget.get<int>(), eos,
-                    request.value("verify", false)) << endl;
+                    cache.get(), request.value("verify", false), request.value("fixed", false)) << endl;
             }
             catch (const exception& error)
             {

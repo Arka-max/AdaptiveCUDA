@@ -1,4 +1,5 @@
 #pragma once
+#include "adaptivecuda/kv_cache.h"
 
 #include "adaptivecuda/model_config.h"
 #include "adaptivecuda/model_weights.h"
@@ -15,7 +16,7 @@ struct LayerBuffers
     Tensor norm, q, k, v, scores, probabilities, context, attention;
     Tensor residual, gate, up, activated, product, down;
 
-    LayerBuffers(const ModelConfig& config, int tokens);
+    LayerBuffers(const ModelConfig& config, int tokens, int past = 0);
 };
 
 Tensor& checkedWeight(ModelWeights& weights, const WeightLoader& loader,
@@ -25,4 +26,5 @@ LayerWeights loadLayer(ModelWeights& weights, const WeightLoader& loader,
     const ModelConfig& config, int layerIndex, bool inspect = false);
 
 void decoderLayer(const ModelConfig& config, const LayerWeights& weights,
-    LayerBuffers& buffers, Tensor& input, Tensor& output);
+    LayerBuffers& buffers, Tensor& input, Tensor& output, KVCache* cache = nullptr,
+    int layerIndex = 0);

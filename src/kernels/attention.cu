@@ -8,19 +8,20 @@ using namespace std;
 #include <math_constants.h>
 
 __global__ void attentionScoresKernel(const float* q, const float* k, float* scores,
-    int numTokens, int numHeads, int numKVHeads, int headDim)
+    int numTokens, int numHeads, int numKVHeads, int headDim, int past)
 {
+    int keys = past + numTokens;
     int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= numHeads * numTokens * numTokens)
+    if (index >= numHeads * numTokens * (numTokens + past))
     {
         return;
     }
 
     // Scores are [query head, query position, key position].
-    int col = index % numTokens;
-    int row = (index / numTokens) % numTokens;
-    int queryHead = index / numTokens / numTokens;
-    if (col > row)
+    int col = index % keys;
+    int row = (index / keys) % numTokens;
+    int queryHead = index / keys / numTokens;
+    if (col > past + row)
     {
         scores[index] = -CUDART_INF_F;
         return;
@@ -38,8 +39,9 @@ __global__ void attentionScoresKernel(const float* q, const float* k, float* sco
 }
 
 __global__ void attentionOutputKernel(const float* probabilities, const float* v, float* output,
-    int numTokens, int numHeads, int numKVHeads, int headDim)
+    int numTokens, int numHeads, int numKVHeads, int headDim, int past)
 {
+    int keys = past + numTokens;
     int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= numTokens * numHeads * headDim)
     {
@@ -52,9 +54,9 @@ __global__ void attentionOutputKernel(const float* probabilities, const float* v
     int kvHead = queryHead / (numHeads / numKVHeads);
     int dim = index % headDim;
     float sum = 0.0f;
-    for (int col = 0; col <= row; col++)
+    for (int col = 0; col <= past + row; col++)
     {
-        int pIndex = (queryHead * numTokens + row) * numTokens + col;
+        int pIndex = (queryHead * numTokens + row) * keys + col;
         int vIndex = (col * numKVHeads + kvHead) * headDim + dim;
         sum += probabilities[pIndex] * v[vIndex];
     }
@@ -72,13 +74,14 @@ static void validateAttention(int numTokens, int numHeads, int numKVHeads, int h
 }
 
 void launchAttentionScoresKernel(const float* q, const float* k, float* scores,
-    int numTokens, int numHeads, int numKVHeads, int headDim, int threadsPerBlock)
+    int numTokens, int numHeads, int numKVHeads, int headDim, int threadsPerBlock, int past)
 {
+    if (past < 0) throw invalid_argument("Negative cached length");
     validateAttention(numTokens, numHeads, numKVHeads, headDim, threadsPerBlock);
-    int elements = numHeads * numTokens * numTokens;
+    int elements = numHeads * numTokens * (numTokens + past);
     int blocks = (elements + threadsPerBlock - 1) / threadsPerBlock;
     attentionScoresKernel<<<blocks, threadsPerBlock>>>(q, k, scores,
-        numTokens, numHeads, numKVHeads, headDim);
+        numTokens, numHeads, numKVHeads, headDim, past);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess)
     {
@@ -87,13 +90,14 @@ void launchAttentionScoresKernel(const float* q, const float* k, float* scores,
 }
 
 void launchAttentionOutputKernel(const float* probabilities, const float* v, float* output,
-    int numTokens, int numHeads, int numKVHeads, int headDim, int threadsPerBlock)
+    int numTokens, int numHeads, int numKVHeads, int headDim, int threadsPerBlock, int past)
 {
+    if (past < 0) throw invalid_argument("Negative cached length");
     validateAttention(numTokens, numHeads, numKVHeads, headDim, threadsPerBlock);
     int elements = numHeads * numTokens * headDim;
     int blocks = (elements + threadsPerBlock - 1) / threadsPerBlock;
     attentionOutputKernel<<<blocks, threadsPerBlock>>>(probabilities, v, output,
-        numTokens, numHeads, numKVHeads, headDim);
+        numTokens, numHeads, numKVHeads, headDim, past);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess)
     {

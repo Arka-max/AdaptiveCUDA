@@ -11,14 +11,14 @@
 
 using namespace std;
 
-LayerBuffers::LayerBuffers(const ModelConfig& config, int tokens)
+LayerBuffers::LayerBuffers(const ModelConfig& config, int tokens, int past)
     : numTokens(config.checkedLength(tokens)),
       norm({numTokens, config.hiddenDim}),
       q({numTokens, config.hiddenDim}),
       k({numTokens, config.numKVHeads * config.headDim}),
       v({numTokens, config.numKVHeads * config.headDim}),
-      scores({config.numHeads, numTokens, numTokens}),
-      probabilities({config.numHeads, numTokens, numTokens}),
+      scores({config.numHeads, numTokens, config.checkedLength(numTokens + past)}),
+      probabilities({config.numHeads, numTokens, config.checkedLength(numTokens + past)}),
       context({numTokens, config.hiddenDim}),
       attention({numTokens, config.hiddenDim}),
       residual({numTokens, config.hiddenDim}),
@@ -97,8 +97,9 @@ LayerWeights loadLayer(ModelWeights& weights, const WeightLoader& loader,
 }
 
 void decoderLayer(const ModelConfig& config, const LayerWeights& w,
-    LayerBuffers& b, Tensor& input, Tensor& output)
+    LayerBuffers& b, Tensor& input, Tensor& output, KVCache* cache, int layerIndex)
 {
+    int past = cache ? cache->size() : 0;
     int n = b.numTokens;
     int hidden = config.hiddenDim;
     int heads = config.numHeads;
@@ -120,13 +121,17 @@ void decoderLayer(const ModelConfig& config, const LayerWeights& w,
         n, hidden, kvHeads * dim, 8);
 
     // Each RoPE thread reads both members of its pair before writing either one.
-    launchRoPEKernel(b.q.getData(), b.q.getData(), n, heads, dim, config.ropeTheta, 0, 256);
-    launchRoPEKernel(b.k.getData(), b.k.getData(), n, kvHeads, dim, config.ropeTheta, 0, 256);
-    launchAttentionScoresKernel(b.q.getData(), b.k.getData(), b.scores.getData(),
-        n, heads, kvHeads, dim, 256);
-    launchSoftmaxKernel(b.scores.getData(), b.probabilities.getData(), heads * n, n, 256);
-    launchAttentionOutputKernel(b.probabilities.getData(), b.v.getData(), b.context.getData(),
-        n, heads, kvHeads, dim, 256);
+    launchRoPEKernel(b.q.getData(), b.q.getData(), n, heads, dim, config.ropeTheta, past, 256);
+    launchRoPEKernel(b.k.getData(), b.k.getData(), n, kvHeads, dim, config.ropeTheta, past, 256);
+    // Cache rotated keys and unrotated values, never queries.
+    if (cache) cache->append(layerIndex, b.k, b.v);
+    float* keys = cache ? cache->key(layerIndex) : b.k.getData();
+    float* values = cache ? cache->value(layerIndex) : b.v.getData();
+    launchAttentionScoresKernel(b.q.getData(), keys, b.scores.getData(),
+        n, heads, kvHeads, dim, 256, past);
+    launchSoftmaxKernel(b.scores.getData(), b.probabilities.getData(), heads * n, past + n, 256);
+    launchAttentionOutputKernel(b.probabilities.getData(), values, b.context.getData(),
+        n, heads, kvHeads, dim, 256, past);
     launchTiledLinearKernel(b.context.getData(), w.o.getData(), b.attention.getData(),
         n, hidden, hidden, 8);
     tensorAdd(input, b.attention, b.residual);

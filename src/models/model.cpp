@@ -62,7 +62,7 @@ static void snapshot(const string& name, Tensor& tensor)
     if (!file) throw runtime_error("Cannot write " + name);
 }
 
-void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect)
+void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect, KVCache* cache)
 {
     if (ids.size() > 2048 || logits.getShape() != vector<int>{1, config.vocabSize})
     {
@@ -75,7 +75,8 @@ void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect)
         if (id < 0 || id >= config.vocabSize) throw invalid_argument("Invalid input ID");
     }
 
-    LayerBuffers buffers(config, n);
+    if (cache) cache->check(config, n);
+    LayerBuffers buffers(config, n, cache ? cache->size() : 0);
     Tensor first({n, hidden}), second({n, hidden});
     Tensor* input = &first;
     Tensor* output = &second;
@@ -87,7 +88,7 @@ void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect)
     launchEmbeddingKernel(raw, embedding.getData(), input->getData(), n, hidden);
     for (int i = 0; i < config.numLayers; i++)
     {
-        decoderLayer(config, layers[i], buffers, *input, *output);
+        decoderLayer(config, layers[i], buffers, *input, *output, cache, i);
         // Swap pointers, without copying any hidden states.
         swap(input, output);
         if (inspect && (i == 0 || i == config.numLayers / 2 || i == config.numLayers - 1))
@@ -106,6 +107,12 @@ void Model::forward(const vector<int>& ids, Tensor& logits, bool inspect)
     launchTiledLinearKernel(last, head.getData(), logits.getData(), 1, hidden,
         config.vocabSize, 8);
     if (inspect) snapshot("logits", logits);
+    // Commit the new positions once, after all layers have written their rows.
+    if (cache)
+    {
+        checkModelCuda(cudaDeviceSynchronize());
+        cache->advance(n);
+    }
 }
 
 bool testModel(bool inspect)

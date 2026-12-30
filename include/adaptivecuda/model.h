@@ -8,7 +8,8 @@ struct Model
     std::vector<LayerWeights> layers;
 
     Model();
-    void forward(const std::vector<int>& ids, Tensor& logits, bool inspect = false);
+    void forward(const std::vector<int>& ids, Tensor& logits, bool inspect = false,
+        KVCache* cache = nullptr);
 };
 
 double freeMemoryMiB();
